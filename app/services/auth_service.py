@@ -1,6 +1,7 @@
 ﻿
 from datetime import datetime, timedelta, timezone
 import re
+import secrets
 
 from fastapi import HTTPException, status
 from sqlalchemy.exc import IntegrityError
@@ -72,12 +73,35 @@ def get_user_by_phone(
         .first()
     )
 
+def _check_otp_test_key(test_key: str | None) -> None:
+    """Require the private key whenever temporary OTP test mode is active."""
+    if not settings.OTP_TEST_MODE:
+        return
 
+    configured_key = settings.OTP_TEST_KEY
+
+    if not configured_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="OTP testing mode is not configured securely.",
+        )
+
+    if not test_key or not secrets.compare_digest(
+        test_key,
+        configured_key,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid OTP testing key.",
+        )
 def request_otp(
     db: Session,
     phone_number: str,
     purpose: str,
+    test_key: str | None = None,
 ) -> None:
+    _check_otp_test_key(test_key)
+
     phone_number = normalize_phone(phone_number)
     now = datetime.now(timezone.utc)
 
@@ -122,8 +146,7 @@ def request_otp(
             detail="Please wait before requesting another OTP.",
         )
 
-    # Only the newest challenge for a purpose may be used. This also closes
-    # older verified reset tokens when the user requests a replacement OTP.
+    # Only the newest challenge for a purpose may be used.
     db.query(OTPVerification).filter(
         OTPVerification.phone_number == phone_number,
         OTPVerification.purpose == purpose,
@@ -133,7 +156,12 @@ def request_otp(
         synchronize_session=False,
     )
 
-    otp = generate_otp()
+    # Fixed OTP only in protected testing mode.
+    otp = (
+        settings.OTP_TEST_CODE
+        if settings.OTP_TEST_MODE
+        else generate_otp()
+    )
 
     verification = OTPVerification(
         phone_number=phone_number,
@@ -153,16 +181,18 @@ def request_otp(
         db.rollback()
         raise
 
-    # SMS delivery happens after the OTP has been saved.
-    get_sms_provider().send_otp(phone_number, otp)
-
-
+    # SMS is sent only during normal production operation.
+    if not settings.OTP_TEST_MODE:
+        get_sms_provider().send_otp(phone_number, otp)
 def verify_otp(
     db: Session,
     phone_number: str,
     purpose: str,
     code: str,
+    test_key: str | None = None,
 ) -> tuple[str, int]:
+    _check_otp_test_key(test_key)
+
     phone_number = normalize_phone(phone_number)
     now = datetime.now(timezone.utc)
 
@@ -198,8 +228,6 @@ def verify_otp(
             detail="Maximum OTP attempts exceeded.",
         )
 
-    # A verified code is one-use even while its separate registration/reset
-    # token remains usable. Never mint additional tokens from the same OTP.
     if verification.verified_at is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -208,8 +236,10 @@ def verify_otp(
 
     if verification.code_hash != hash_otp(code):
         verification.attempts += 1
+
         if verification.attempts >= verification.max_attempts:
             verification.consumed_at = now
+
         db.commit()
 
         if verification.attempts >= verification.max_attempts:
@@ -236,8 +266,6 @@ def verify_otp(
     db.commit()
 
     return verification_token, 600
-
-
 def _get_verified_token(
     db: Session,
     phone_number: str,

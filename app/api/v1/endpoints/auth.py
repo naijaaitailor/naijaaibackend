@@ -1,15 +1,23 @@
 ﻿
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    status,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.dependencies.auth import get_current_user
+
 from app.models.user import User
 from app.models.wallet import Wallet
 from app.models.tailor import Tailor
 from app.models.seller_marketplace import SellerApplication
+
 from app.schemas.auth import (
     LoginRequest,
     LogoutRequest,
@@ -24,6 +32,7 @@ from app.schemas.auth import (
     VerifyOTPRequest,
     VerifyOTPResponse,
 )
+
 from app.services.auth_service import (
     confirm_password_reset,
     create_user,
@@ -68,18 +77,27 @@ def build_token_response(
     }
 
 
+# ============================================================
+# OTP REQUEST
+# ============================================================
+
 @router.post(
     "/request-otp",
     response_model=RequestOTPResponse,
 )
 def request_otp_endpoint(
     payload: RequestOTPRequest,
+    otp_test_key: str | None = Header(
+        default=None,
+        alias="X-OTP-Test-Key",
+    ),
     db: Session = Depends(get_db),
 ):
     request_otp(
         db=db,
         phone_number=payload.phone_number,
         purpose=payload.purpose,
+        test_key=otp_test_key,
     )
 
     return RequestOTPResponse(
@@ -88,27 +106,40 @@ def request_otp_endpoint(
     )
 
 
+# ============================================================
+# OTP VERIFICATION
+# ============================================================
+
 @router.post(
     "/verify-otp",
     response_model=VerifyOTPResponse,
 )
 def verify_otp_endpoint(
     payload: VerifyOTPRequest,
+    otp_test_key: str | None = Header(
+        default=None,
+        alias="X-OTP-Test-Key",
+    ),
     db: Session = Depends(get_db),
 ):
-    token, expires_in = verify_otp(
+    verification_token, expires_in = verify_otp(
         db=db,
         phone_number=payload.phone_number,
         purpose=payload.purpose,
         code=payload.code,
+        test_key=otp_test_key,
     )
 
     return VerifyOTPResponse(
         message="OTP verified successfully.",
-        verification_token=token,
+        verification_token=verification_token,
         expires_in_seconds=expires_in,
     )
 
+
+# ============================================================
+# USER REGISTRATION
+# ============================================================
 
 @router.post(
     "/register",
@@ -132,12 +163,16 @@ def register(
     access_token, refresh_token = issue_tokens(db, user)
 
     return build_token_response(
-        db,
-        user,
-        access_token,
-        refresh_token,
+        db=db,
+        user=user,
+        access_token=access_token,
+        refresh_token=refresh_token,
     )
 
+
+# ============================================================
+# USER LOGIN
+# ============================================================
 
 @router.post("/login")
 def login(
@@ -151,12 +186,16 @@ def login(
     )
 
     return build_token_response(
-        db,
-        user,
-        access_token,
-        refresh_token,
+        db=db,
+        user=user,
+        access_token=access_token,
+        refresh_token=refresh_token,
     )
 
+
+# ============================================================
+# REFRESH TOKEN
+# ============================================================
 
 @router.post("/refresh")
 def refresh(
@@ -169,12 +208,16 @@ def refresh(
     )
 
     return build_token_response(
-        db,
-        user,
-        access_token,
-        refresh_token,
+        db=db,
+        user=user,
+        access_token=access_token,
+        refresh_token=refresh_token,
     )
 
+
+# ============================================================
+# LOGOUT
+# ============================================================
 
 @router.post("/logout")
 def logout_endpoint(
@@ -186,8 +229,14 @@ def logout_endpoint(
         raw_refresh_token=payload.refresh_token,
     )
 
-    return {"message": "Logged out successfully."}
+    return {
+        "message": "Logged out successfully."
+    }
 
+
+# ============================================================
+# PASSWORD RESET CONFIRMATION
+# ============================================================
 
 @router.post(
     "/password-reset/confirm",
@@ -205,6 +254,10 @@ def password_reset_confirm(
     )
 
 
+# ============================================================
+# GET CURRENT USER PROFILE
+# ============================================================
+
 @router.get("/me")
 def get_me(
     db: Session = Depends(get_db),
@@ -215,10 +268,21 @@ def get_me(
         .filter(Wallet.user_id == current_user.id)
         .first()
     )
-    seller_application = db.query(SellerApplication).filter(
-        SellerApplication.user_id == current_user.id
-    ).order_by(SellerApplication.id.desc()).first()
-    tailor_profile = db.query(Tailor).filter(Tailor.user_id == current_user.id).first()
+
+    seller_application = (
+        db.query(SellerApplication)
+        .filter(
+            SellerApplication.user_id == current_user.id
+        )
+        .order_by(SellerApplication.id.desc())
+        .first()
+    )
+
+    tailor_profile = (
+        db.query(Tailor)
+        .filter(Tailor.user_id == current_user.id)
+        .first()
+    )
 
     return {
         "id": current_user.id,
@@ -228,9 +292,18 @@ def get_me(
         "is_phone_verified": current_user.is_phone_verified,
         "role_customer": current_user.role_customer,
         "role_tailor": current_user.role_tailor,
-        "is_seller": bool(seller_application and seller_application.status == "approved"),
-        "seller_application_status": seller_application.status if seller_application else None,
-        "is_tailor_approved": bool(tailor_profile and tailor_profile.is_active),
+        "is_seller": bool(
+            seller_application
+            and seller_application.status == "approved"
+        ),
+        "seller_application_status": (
+            seller_application.status
+            if seller_application
+            else None
+        ),
+        "is_tailor_approved": bool(
+            tailor_profile and tailor_profile.is_active
+        ),
         "is_admin": current_user.is_admin,
         "wallet": (
             {
@@ -244,6 +317,10 @@ def get_me(
         ),
     }
 
+
+# ============================================================
+# UPDATE CURRENT USER EMAIL
+# ============================================================
 
 @router.put(
     "/me/email",
@@ -276,8 +353,10 @@ def update_my_email(
     try:
         db.commit()
         db.refresh(current_user)
+
     except IntegrityError:
         db.rollback()
+
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This email address is already registered.",
