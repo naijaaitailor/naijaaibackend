@@ -26,10 +26,15 @@ class Settings(BaseSettings):
     OTP_RESEND_COOLDOWN_SECONDS: int = 60
 
     # Temporary internal OTP testing mode
-    # Keep disabled by default, especially in production.
+    # Requires the private X-OTP-Test-Key header.
     OTP_TEST_MODE: bool = False
     OTP_TEST_KEY: str | None = None
     OTP_TEST_CODE: str = "123456"
+
+    # Temporary demo registration mode
+    # Returns a demo OTP for registration only.
+    # Must remain disabled in production.
+    OTP_DEMO_REGISTRATION_MODE: bool = False
 
     # CORS
     CORS_ORIGINS: str = "*"

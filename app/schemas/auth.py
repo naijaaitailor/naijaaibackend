@@ -10,6 +10,7 @@ class RequestOTPRequest(BaseModel):
 class RequestOTPResponse(BaseModel):
     message: str
     expires_in_seconds: int
+    demo_otp: str | None = None
 
 
 class VerifyOTPRequest(BaseModel):
@@ -33,7 +34,11 @@ class RegisterRequest(BaseModel):
     email: EmailStr | None = None
     password: str = Field(min_length=8, max_length=72)
     verification_token: str
-    referral_code: str | None = Field(default=None, min_length=4, max_length=24)
+    referral_code: str | None = Field(
+        default=None,
+        min_length=4,
+        max_length=24,
+    )
 
 
 class LoginRequest(BaseModel):
@@ -89,5 +94,7 @@ class WalletSummaryResponse(BaseModel):
         return self.balance_kobo / 100
 
     model_config = {"from_attributes": True}
+
+
 class UpdateEmailRequest(BaseModel):
     email: EmailStr

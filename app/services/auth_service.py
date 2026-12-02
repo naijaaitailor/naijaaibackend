@@ -26,37 +26,47 @@ from app.services.platform_service import attach_referral, get_platform_config
 
 
 def normalize_phone(phone_number: str) -> str:
-    """Remove common phone formatting while preserving the country prefix.
-
-    We deliberately do not infer a country code: ``080...`` and ``+23480...``
-    are only equivalent when the caller's country is known.
-    """
+    """Normalize common phone formatting without guessing country codes."""
     value = phone_number.strip()
+
     if value.startswith("00"):
         value = "+" + value[2:]
+
     if value.startswith("+"):
         digits = re.sub(r"[\s()./-]", "", value[1:])
         normalized = "+" + digits
+
         if not re.fullmatch(r"\+[0-9]{7,19}", normalized):
-            raise HTTPException(status_code=422, detail="Invalid phone number.")
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid phone number.",
+            )
+
         return normalized
+
     digits = re.sub(r"[\s()./-]", "", value)
+
     if not re.fullmatch(r"[0-9]{7,20}", digits):
-        raise HTTPException(status_code=422, detail="Invalid phone number.")
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid phone number.",
+        )
+
     return digits
 
 
 def _as_utc(value: datetime) -> datetime:
     """SQLite may return naive datetimes for timezone-aware columns."""
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+
+    return value.astimezone(timezone.utc)
 
 
 def _hash_password_for_storage(password: str) -> str:
     try:
         return hash_password(password)
     except ValueError as exc:
-        # bcrypt limits input to 72 UTF-8 bytes; Pydantic's character limit
-        # alone does not enforce that for multibyte passwords.
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Password cannot exceed 72 UTF-8 bytes.",
@@ -73,8 +83,26 @@ def get_user_by_phone(
         .first()
     )
 
-def _check_otp_test_key(test_key: str | None) -> None:
-    """Require the private key whenever temporary OTP test mode is active."""
+
+def _check_otp_test_key(
+    test_key: str | None,
+    purpose: str,
+) -> None:
+    """
+    Require the private test key when protected OTP test mode is active.
+
+    Demo registration is the only operation allowed to bypass the key.
+    Password reset continues to require the private key when test mode
+    is enabled.
+    """
+    is_demo_registration = (
+        settings.OTP_DEMO_REGISTRATION_MODE
+        and purpose == "registration"
+    )
+
+    if is_demo_registration:
+        return
+
     if not settings.OTP_TEST_MODE:
         return
 
@@ -94,17 +122,31 @@ def _check_otp_test_key(test_key: str | None) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid OTP testing key.",
         )
+
+
 def request_otp(
     db: Session,
     phone_number: str,
     purpose: str,
     test_key: str | None = None,
-) -> None:
-    _check_otp_test_key(test_key)
+) -> str | None:
+    """
+    Request an OTP.
+
+    Returns the demo OTP only for demo registration.
+    Normal OTP requests and password-reset requests return None.
+    """
+    is_demo_registration = (
+        settings.OTP_DEMO_REGISTRATION_MODE
+        and purpose == "registration"
+    )
+
+    _check_otp_test_key(test_key, purpose)
 
     phone_number = normalize_phone(phone_number)
     now = datetime.now(timezone.utc)
 
+    # Check registration eligibility.
     if purpose == "registration":
         if get_user_by_phone(db, phone_number):
             raise HTTPException(
@@ -112,6 +154,7 @@ def request_otp(
                 detail="An account with this phone number already exists.",
             )
 
+    # Password reset is only allowed for existing accounts.
     elif purpose == "password_reset":
         if not get_user_by_phone(db, phone_number):
             raise HTTPException(
@@ -125,6 +168,7 @@ def request_otp(
             detail="Unsupported OTP purpose.",
         )
 
+    # Enforce resend cooldown.
     recent = (
         db.query(OTPVerification)
         .filter(
@@ -146,7 +190,7 @@ def request_otp(
             detail="Please wait before requesting another OTP.",
         )
 
-    # Only the newest challenge for a purpose may be used.
+    # Invalidate any older active challenge.
     db.query(OTPVerification).filter(
         OTPVerification.phone_number == phone_number,
         OTPVerification.purpose == purpose,
@@ -156,10 +200,14 @@ def request_otp(
         synchronize_session=False,
     )
 
-    # Fixed OTP only in protected testing mode.
+    # Use the fixed code in protected test mode or demo registration.
+    use_fixed_code = (
+        settings.OTP_TEST_MODE or is_demo_registration
+    )
+
     otp = (
         settings.OTP_TEST_CODE
-        if settings.OTP_TEST_MODE
+        if use_fixed_code
         else generate_otp()
     )
 
@@ -181,9 +229,20 @@ def request_otp(
         db.rollback()
         raise
 
-    # SMS is sent only during normal production operation.
-    if not settings.OTP_TEST_MODE:
-        get_sms_provider().send_otp(phone_number, otp)
+    # Never send SMS in testing or demo mode.
+    if not settings.OTP_TEST_MODE and not is_demo_registration:
+        try:
+            get_sms_provider().send_otp(phone_number, otp)
+        except Exception:
+            # Invalidate the challenge if the SMS provider fails.
+            verification.consumed_at = datetime.now(timezone.utc)
+            db.commit()
+            raise
+
+    # Only demo registration exposes the OTP in the API response.
+    return otp if is_demo_registration else None
+
+
 def verify_otp(
     db: Session,
     phone_number: str,
@@ -191,7 +250,8 @@ def verify_otp(
     code: str,
     test_key: str | None = None,
 ) -> tuple[str, int]:
-    _check_otp_test_key(test_key)
+    """Verify an OTP and issue a short-lived verification token."""
+    _check_otp_test_key(test_key, purpose)
 
     phone_number = normalize_phone(phone_number)
     now = datetime.now(timezone.utc)
@@ -217,6 +277,7 @@ def verify_otp(
     if _as_utc(verification.expires_at) <= now:
         verification.consumed_at = now
         db.commit()
+
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="OTP has expired.",
@@ -234,7 +295,10 @@ def verify_otp(
             detail="OTP has already been used.",
         )
 
-    if verification.code_hash != hash_otp(code):
+    if not secrets.compare_digest(
+        verification.code_hash,
+        hash_otp(code),
+    ):
         verification.attempts += 1
 
         if verification.attempts >= verification.max_attempts:
@@ -266,6 +330,8 @@ def verify_otp(
     db.commit()
 
     return verification_token, 600
+
+
 def _get_verified_token(
     db: Session,
     phone_number: str,
@@ -297,10 +363,13 @@ def _get_verified_token(
 
     if (
         verification.verification_token_expires_at is None
-        or _as_utc(verification.verification_token_expires_at) <= now
+        or _as_utc(
+            verification.verification_token_expires_at
+        ) <= now
     ):
         verification.consumed_at = now
         db.commit()
+
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Verification token has expired.",
@@ -344,13 +413,12 @@ def create_user(
         )
 
         db.add(user)
-
-        # Obtain the new user ID without committing yet.
         db.flush()
 
         # Automatically create the user's zero-balance NGN wallet.
         create_wallet(db, user.id)
 
+        # Attach the referral, if one was supplied.
         attach_referral(
             db,
             user.id,
@@ -358,10 +426,9 @@ def create_user(
             get_platform_config(db),
         )
 
-        # Consume the OTP verification token in the same transaction.
+        # Consume the verification token in the same transaction.
         verification.consumed_at = datetime.now(timezone.utc)
 
-        # User, wallet and token consumption commit together.
         db.commit()
         db.refresh(user)
 
@@ -374,7 +441,6 @@ def create_user(
     except IntegrityError as exc:
         db.rollback()
 
-        # A concurrent registration may have claimed the same phone.
         if get_user_by_phone(db, phone_number):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -383,7 +449,10 @@ def create_user(
 
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Registration conflicted with an existing record. Please try again.",
+            detail=(
+                "Registration conflicted with an existing record. "
+                "Please try again."
+            ),
         ) from exc
 
     except Exception:
@@ -579,6 +648,7 @@ def confirm_password_reset(
 
         verification.consumed_at = datetime.now(timezone.utc)
 
+        # Revoke all active refresh tokens after a password reset.
         db.query(RefreshToken).filter(
             RefreshToken.user_id == user.id,
             RefreshToken.revoked_at.is_(None),

@@ -47,6 +47,10 @@ from app.services.auth_service import (
 router = APIRouter()
 
 
+# ============================================================
+# TOKEN RESPONSE BUILDER
+# ============================================================
+
 def build_token_response(
     db: Session,
     user: User,
@@ -93,16 +97,41 @@ def request_otp_endpoint(
     ),
     db: Session = Depends(get_db),
 ):
-    request_otp(
+    """
+    Request an OTP for registration or password reset.
+
+    Demo registration:
+        Returns demo_otp when OTP_DEMO_REGISTRATION_MODE=True.
+
+    Normal operation:
+        Sends OTP through the configured SMS provider.
+
+    Password reset:
+        Never returns demo_otp.
+    """
+
+    demo_otp = request_otp(
         db=db,
         phone_number=payload.phone_number,
         purpose=payload.purpose,
         test_key=otp_test_key,
     )
 
+    # Only expose the OTP for explicitly enabled demo registration.
+    if (
+        settings.OTP_DEMO_REGISTRATION_MODE
+        and payload.purpose == "registration"
+    ):
+        return RequestOTPResponse(
+            message="Demo registration OTP generated successfully.",
+            expires_in_seconds=settings.OTP_EXPIRE_MINUTES * 60,
+            demo_otp=demo_otp,
+        )
+
     return RequestOTPResponse(
         message="OTP sent successfully.",
         expires_in_seconds=settings.OTP_EXPIRE_MINUTES * 60,
+        demo_otp=None,
     )
 
 
