@@ -1,6 +1,6 @@
 ﻿from datetime import datetime
 
-from sqlalchemy import DateTime, Integer, String
+from sqlalchemy import Boolean, DateTime, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -23,6 +23,10 @@ class OTPVerification(Base, TimestampMixin):
         index=True,
         nullable=False,
     )
+
+    # Follow this challenge through verification so a later settings change
+    # cannot make a demo/test code count as proof of phone ownership.
+    is_demo: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     code_hash: Mapped[str] = mapped_column(
         String(64),

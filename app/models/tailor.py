@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -67,7 +67,37 @@ class Tailor(Base, TimestampMixin):
         String(20), default="pending", nullable=False, index=True
     )
 
+    business_latitude: Mapped[float | None] = mapped_column(Float)
+    business_longitude: Mapped[float | None] = mapped_column(Float)
+
     user = relationship(
         "User",
         back_populates="tailor",
     )
+
+
+class TailorReview(Base, TimestampMixin):
+    __tablename__ = "tailor_reviews"
+    __table_args__ = (UniqueConstraint("customer_id", "tailor_id", "tailoring_request_id", name="uq_tailor_review_customer_request"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
+    tailor_id: Mapped[int] = mapped_column(ForeignKey("tailors.id", ondelete="CASCADE"), nullable=False, index=True)
+    tailoring_request_id: Mapped[int | None] = mapped_column(ForeignKey("tailoring_requests.id", ondelete="SET NULL"))
+    rating: Mapped[int] = mapped_column(Integer, nullable=False)
+    body: Mapped[str | None] = mapped_column(Text)
+
+
+class TailorPortfolioEntry(Base, TimestampMixin):
+    __tablename__ = "tailor_portfolio_entries"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    tailor_id: Mapped[int] = mapped_column(ForeignKey("tailors.id", ondelete="CASCADE"), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(140), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    specializations: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # Relative filenames only. Files remain outside /media static serving and
+    # are streamed by an authorization checked endpoint.
+    images: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending", index=True)
+    archived_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True))

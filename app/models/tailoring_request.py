@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -20,6 +20,13 @@ class TailoringRequest(Base, TimestampMixin):
     instructions: Mapped[str | None] = mapped_column(Text)
     delivery_address: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending", index=True)
+    payment_status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    payment_amount_kobo: Mapped[int | None] = mapped_column(Integer)
+    progress_stage: Mapped[str | None] = mapped_column(String(32))
+    estimated_completion_at: Mapped[object | None] = mapped_column(DateTime(timezone=True))
+    garment_type: Mapped[str | None] = mapped_column(String(100))
+    material_type: Mapped[str | None] = mapped_column(String(100))
+    complexity: Mapped[str | None] = mapped_column(String(40))
 
 
 class TailoringRequestEvent(Base):
@@ -30,3 +37,4 @@ class TailoringRequestEvent(Base):
     actor_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

@@ -73,14 +73,21 @@ def test_login_seller_approval_product_images_variants_and_orders(monkeypatch, t
             approved = client.patch(f"/api/v1/admin/seller-applications/{application_id}", headers=admin_auth, json={"status": "approved", "reason": "Test fixture approval"})
             assert approved.status_code == 200 and approved.json()["status"] == "approved"
 
-            category = client.post("/api/v1/categories", headers=admin_auth, json={"name": "Test Fabrics", "slug": "test-fabrics"})
+            category = client.post("/api/v1/categories", headers=admin_auth, json={"name": "Test Fabrics", "slug": "test-fabrics", "description": "Integration fixture category"})
             assert category.status_code == 201, category.text
+            invalid_listing = client.post("/api/v1/products", headers=seller_auth, json={
+                "category_id": category.json()["id"], "name": "Weak listing", "description": " ",
+                "price": 12500, "stock_quantity": 1,
+            })
+            assert invalid_listing.status_code == 422
             product = client.post("/api/v1/products", headers=seller_auth, json={
                 "category_id": category.json()["id"], "name": "Test Ankara Fabric", "description": "Fixture listing",
                 "price": 12500, "stock_quantity": 10, "condition": "new", "currency": "NGN",
             })
             assert product.status_code == 201, product.text
+            assert product.json()["is_active"] is False
             product_id = product.json()["id"]
+            assert client.get(f"/api/v1/products/{product_id}").status_code == 404
 
             image = io.BytesIO()
             Image.new("RGB", (8, 8), color="navy").save(image, format="PNG")

@@ -17,6 +17,7 @@ from app.models.seller_marketplace import ProductVariant, SellerApplication
 from app.models.user import User
 from app.models.wallet import Wallet
 from app.models.wallet_transaction import WalletTransaction
+from app.models.commission import CommissionRecord, CommissionLedgerEntry
 from app.services import marketplace_checkout_service, paystack_service
 
 
@@ -116,6 +117,8 @@ def test_multi_seller_paystack_checkout_is_one_payment_and_idempotent(monkeypatc
             assert verified.json()["status"] == "success"
             assert all(order["payment_status"] == "success" for order in verified.json()["orders"])
             assert client.get("/api/v1/cart", headers=headers).json()["items"] == []
+            duplicate_payment_event = client.post("/api/v1/marketplace/checkout/verify", headers=headers, json={"reference": body["reference"]})
+            assert duplicate_payment_event.status_code == 200
 
             replay = client.post("/api/v1/marketplace/checkout/initialize", headers={**headers, "Idempotency-Key": "multi-seller-checkout-001"}, json={"delivery_address": "1 Test Road, Lagos", "email": "checkout-customer@example.com"})
             assert replay.status_code == 201 and replay.json()["reference"] == body["reference"]
@@ -125,6 +128,9 @@ def test_multi_seller_paystack_checkout_is_one_payment_and_idempotent(monkeypatc
                 assert db.query(MarketplaceCheckout).count() == 1
                 assert db.query(MarketplaceCheckoutOrder).count() == 3
                 assert db.query(WalletTransaction).count() == 0
+                assert db.query(CommissionRecord).count() == 3
+                assert db.query(CommissionLedgerEntry).filter(CommissionLedgerEntry.entry_type == "expected").count() == 3
+                assert db.query(CommissionLedgerEntry).filter(CommissionLedgerEntry.entry_type == "collection").count() == 0
                 assert db.query(Product).filter(Product.id == product_ids[0]).one().stock_quantity == 8
                 assert db.query(ProductVariant).filter(ProductVariant.id == variant_id).one().stock_quantity == 3
             finally:
@@ -238,6 +244,19 @@ def test_webhook_signature_helper_uses_sha512_hmac(monkeypatch):
     signature = hmac.new(secret.encode(), body, hashlib.sha512).hexdigest()
     assert paystack_service.verify_paystack_signature(body, signature)
     assert not paystack_service.verify_paystack_signature(body, "wrong")
+
+
+def test_timestamped_paystack_webhook_signature_checks_key_id_and_replay_window(monkeypatch):
+    secret = "whsec_test-signing-secret"
+    key_id = "whk_test1234"
+    body = b'{"event":"transfer.success"}'
+    timestamp = 1_800_000_000
+    monkeypatch.setattr(paystack_service.settings, "PAYSTACK_WEBHOOK_SECRETS", f"{key_id}={secret}")
+    digest = hmac.new(secret.encode(), str(timestamp).encode() + b"." + body, hashlib.sha512).hexdigest()
+    header = f"t={timestamp},v1={key_id}:{digest}"
+    assert paystack_service.verify_paystack_signature(body, header, now=timestamp)
+    assert not paystack_service.verify_paystack_signature(body, header, now=timestamp + 301)
+    assert not paystack_service.verify_paystack_signature(body, f"t={timestamp},v1=whk_other:{digest}", now=timestamp)
 
 
 @pytest.mark.parametrize("altered", ["reference", "amount", "currency"])

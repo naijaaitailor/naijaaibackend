@@ -125,7 +125,12 @@ def delete_product_variant(product_id: int, variant_id: int, db: Session = Depen
     if not row: raise HTTPException(404, "Variant not found.")
     if row.product.seller_id != user.id and not user.is_admin: raise HTTPException(403, "Only the seller can manage variants.")
     require_approved_seller(db, user)
-    db.delete(row); db.commit()
+    product = row.product
+    db.delete(row)
+    db.flush()
+    if not product.images:
+        product.is_active = False
+    db.commit()
 
 def slugify(value: str) -> str:
     return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", value.lower())).strip("-")
@@ -190,7 +195,8 @@ def create_product(payload: ProductCreate, db: Session = Depends(get_db), user: 
         raise HTTPException(404, "Active category not found.")
     slug = slugify(payload.name)
     if db.query(Product.id).filter(Product.slug == slug).first(): slug = f"{slug}-{user.id}-{abs(hash(payload.name)) % 100000}"
-    row = Product(**payload.model_dump(), seller_id=user.id, slug=slug)
+    # Listings stay private until a seller adds at least one product image.
+    row = Product(**payload.model_dump(), seller_id=user.id, slug=slug, is_active=False)
     db.add(row); db.commit(); db.refresh(row); return row
 
 @router.get("/products/{product_id}", response_model=ProductOut)
@@ -230,7 +236,7 @@ def add_product_image(product_id: int, payload: ImageCreate, db: Session = Depen
         for image in product.images: image.is_primary = False
     row = ProductImage(product_id=product_id, image_url=str(payload.image_url), alt_text=payload.alt_text,
                        position=payload.position, is_primary=payload.is_primary)
-    db.add(row); db.commit(); db.refresh(row); return row
+    db.add(row); product.is_active = True; db.commit(); db.refresh(row); return row
 
 @router.post("/products/{product_id}/images/upload", response_model=ImageOut, status_code=201)
 async def upload_product_image(product_id: int, file: UploadFile = File(...), alt_text: str | None = Form(None),
@@ -248,14 +254,19 @@ async def upload_product_image(product_id: int, file: UploadFile = File(...), al
         image.verify()
     except (UnidentifiedImageError, OSError): raise HTTPException(415, "Uploaded file is not a valid image.")
     ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}[image.format]
-    directory = Path("media") / "products" / str(product_id)
+    public_root = Path(settings.PUBLIC_MEDIA_STORAGE_DIR).resolve()
+    product_root = Path(settings.PRODUCT_MEDIA_STORAGE_DIR).resolve()
+    directory = (product_root / str(product_id)).resolve()
+    if product_root not in directory.parents or public_root not in directory.parents:
+        raise HTTPException(500, "Public product media storage is misconfigured.")
     directory.mkdir(parents=True, exist_ok=True)
     filename = f"{uuid.uuid4().hex}{ext}"
     (directory / filename).write_bytes(raw)
     if is_primary:
         for existing in product.images: existing.is_primary = False
-    row = ProductImage(product_id=product_id, image_url=f"/media/products/{product_id}/{filename}", alt_text=alt_text, position=position, is_primary=is_primary)
-    db.add(row); db.commit(); db.refresh(row); return row
+    relative_media_path = directory.joinpath(filename).relative_to(public_root).as_posix()
+    row = ProductImage(product_id=product_id, image_url=f"/media/{relative_media_path}", alt_text=alt_text, position=position, is_primary=is_primary)
+    db.add(row); product.is_active = True; db.commit(); db.refresh(row); return row
 
 @router.delete("/products/{product_id}/images/{image_id}", status_code=204)
 def delete_product_image(product_id: int, image_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):

@@ -1,13 +1,18 @@
 import base64
 import binascii
 import hashlib
+import hmac
 import io
 import json
 import logging
+import re
+import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
+from fastapi.responses import FileResponse
 from openai import APIConnectionError, APIStatusError, OpenAI
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
@@ -16,16 +21,71 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.dependencies.auth import get_current_user
-from app.models.engagement import AIDesign
+from app.models.engagement import AIDesign, AIGarmentVideoJob
 from app.models.user import User
 from app.models.wallet import Wallet
 from app.models.wallet_transaction import WalletTransaction
 from app.models.platform import AIGenerationBatch
 from app.schemas.engagement import AIDesignOut, AIDesignUpdate
 from app.services.platform_service import get_platform_config
+from app.services.ai_video_service import create_rotation_job, refresh_rotation_job, video_job_payload
+from app.services.ai_video_provider import configured_provider
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+class VideoJobRequest(BaseModel):
+    design_id: int
+
+
+@router.get("/video/status")
+def video_generation_status():
+    enabled = settings.AI_VIDEO_ENABLED and configured_provider() is not None
+    duration = settings.AI_VIDEO_DURATION_SECONDS
+    return {"enabled": bool(enabled), "provider": "runway" if enabled else None,
+        "model": "gen4_turbo" if enabled else None,
+        "duration_seconds": duration, "estimated_cost_usd": round(duration * settings.AI_VIDEO_COST_PER_SECOND_USD, 2),
+        "customer_charge": 0, "customer_quota": None,
+        "reason": None if enabled else "Video generation is disabled pending explicit approval and provider configuration."}
+
+
+@router.post("/video/jobs", status_code=202)
+def start_video_job(payload: VideoJobRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    return video_job_payload(create_rotation_job(db, user_id=current_user.id, design_id=payload.design_id))
+
+
+@router.get("/video/jobs/{job_id}")
+def read_video_job(job_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    row = db.query(AIGarmentVideoJob).filter_by(id=job_id, user_id=current_user.id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Video generation job not found.")
+    return video_job_payload(refresh_rotation_job(db, row))
+
+
+@router.get("/video/jobs/{job_id}/media", include_in_schema=False)
+def read_private_video_media(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(AIGarmentVideoJob).filter_by(id=job_id, user_id=current_user.id).first()
+    if row is None or not row.result_video_url or not row.result_video_url.startswith("private-video://"):
+        raise HTTPException(status_code=404, detail="Generated video not found.")
+    owner_and_name = row.result_video_url.removeprefix("private-video://")
+    owner, separator, filename = owner_and_name.partition("/")
+    if not separator or owner != str(current_user.id) or Path(filename).name != filename or not re.fullmatch(r"[A-Za-z0-9._-]{1,180}\.mp4", filename):
+        raise HTTPException(status_code=404, detail="Generated video not found.")
+    root = Path(settings.AI_VIDEO_STORAGE_DIR).resolve()
+    directory = (root / owner).resolve()
+    target = (directory / filename).resolve()
+    if root not in directory.parents or directory not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="Generated video not found.")
+    return FileResponse(target, media_type="video/mp4", headers={
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Vary": "Authorization",
+    })
 
 ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP"}
 MAX_IMAGE_SIDE = 12_000
@@ -41,6 +101,144 @@ class GeneratedDesign(BaseModel):
 class DesignGenerationResponse(BaseModel):
     model: str
     designs: list[GeneratedDesign]
+
+
+def _private_media_url(value: str | None, owner_id: int) -> str | None:
+    if not value:
+        return None
+    from urllib.parse import urlparse
+
+    parsed = urlparse(value)
+    prefix = "/media/ai-designs/"
+    if parsed.path.startswith(prefix):
+        filename = Path(parsed.path).name
+        return f"{settings.API_V1_PREFIX}/ai-designs/private-media/{owner_id}/{filename}"
+    return value
+
+
+def _design_out(row: AIDesign) -> AIDesignOut:
+    return AIDesignOut(
+        id=row.id,
+        image_url=_private_media_url(row.image_url, row.user_id),
+        fabric_image_url=_private_media_url(row.fabric_image_url, row.user_id),
+        style_reference_image_url=_private_media_url(row.style_reference_image_url, row.user_id),
+        style=row.style,
+        occasion=row.occasion,
+        notes=row.notes,
+        model=row.model,
+        is_saved=row.is_saved,
+        created_at=row.created_at,
+    )
+
+
+def _share_signature(design_id: int, owner_id: int, filename: str, expires: int) -> str:
+    message = f"{design_id}:{owner_id}:{filename}:{expires}".encode()
+    key = hashlib.sha256(("naija-ai-design-share-v1:" + settings.JWT_SECRET_KEY).encode()).digest()
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def _private_design_file(owner_id: int, filename: str, db: Session) -> Path:
+    if Path(filename).name != filename or not re.fullmatch(r"[A-Za-z0-9._-]{1,180}\.(png|jpg|webp)", filename, re.I):
+        raise HTTPException(status_code=404, detail="Design image not found.")
+    suffix = f"/{owner_id}/{filename}"
+    referenced = db.query(AIDesign.id).filter(
+        AIDesign.user_id == owner_id,
+        (AIDesign.image_url.endswith(suffix)
+         | AIDesign.fabric_image_url.endswith(suffix)
+         | AIDesign.style_reference_image_url.endswith(suffix)),
+    ).first()
+    if referenced is None:
+        raise HTTPException(status_code=404, detail="Design image not found.")
+
+    private_root = Path(settings.AI_DESIGN_STORAGE_DIR).resolve()
+    public_root = Path(settings.PUBLIC_MEDIA_STORAGE_DIR).resolve()
+    if private_root == public_root or public_root in private_root.parents:
+        raise HTTPException(status_code=404, detail="Design image not found.")
+    private_dir = (private_root / str(owner_id)).resolve()
+    private_path = (private_dir / filename).resolve()
+    if private_root in private_dir.parents and private_dir in private_path.parents and private_path.is_file():
+        return private_path
+
+    # Existing generated files were written to /media/ai-designs. The public
+    # media handler blocks that subtree; owner checks above preserve access.
+    legacy_root = (public_root / "ai-designs").resolve()
+    legacy_dir = (legacy_root / str(owner_id)).resolve()
+    legacy_path = (legacy_dir / filename).resolve()
+    if (public_root in legacy_root.parents and legacy_root in legacy_dir.parents
+            and legacy_dir in legacy_path.parents and legacy_path.is_file()):
+        return legacy_path
+    raise HTTPException(status_code=404, detail="Design image not found.")
+
+
+@router.get("/private-media/{owner_id}/{filename}", include_in_schema=False)
+def read_private_design_media(
+    owner_id: int,
+    filename: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.id != owner_id:
+        raise HTTPException(status_code=404, detail="Design image not found.")
+    path = _private_design_file(owner_id, filename, db)
+    media_type = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}.get(path.suffix.lower())
+    return FileResponse(path, media_type=media_type, headers={
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Vary": "Authorization",
+        "Referrer-Policy": "no-referrer",
+    })
+
+
+@router.post("/history/{design_id}/share-link")
+def create_design_share_link(
+    design_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(AIDesign).filter_by(id=design_id, user_id=current_user.id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Design not found.")
+    from urllib.parse import urlparse
+
+    filename = Path(urlparse(row.image_url).path).name
+    _private_design_file(current_user.id, filename, db)
+    expires = int(time.time()) + settings.AI_DESIGN_SHARE_TTL_SECONDS
+    signature = _share_signature(row.id, row.user_id, filename, expires)
+    path = f"{settings.API_V1_PREFIX}/ai-designs/shared/{row.id}/{filename}"
+    return {
+        "url": f"{str(request.base_url).rstrip('/')}{path}?expires={expires}&signature={signature}",
+        "expires_at": expires,
+        "access": "Anyone with this time-limited link can view this one design.",
+    }
+
+
+@router.get("/shared/{design_id}/{filename}", include_in_schema=False)
+def read_shared_design_media(
+    design_id: int,
+    filename: str,
+    expires: int,
+    signature: str,
+    db: Session = Depends(get_db),
+):
+    row = db.query(AIDesign).filter_by(id=design_id).first()
+    now = int(time.time())
+    if (
+        row is None
+        or expires < now
+        or expires > now + settings.AI_DESIGN_SHARE_TTL_SECONDS + 10
+        or not hmac.compare_digest(signature, _share_signature(design_id, row.user_id, filename, expires))
+    ):
+        raise HTTPException(status_code=404, detail="Shared design not found or the link has expired.")
+    path = _private_design_file(row.user_id, filename, db)
+    if Path(urlparse(row.image_url).path).name != filename:
+        raise HTTPException(status_code=404, detail="Shared design not found.")
+    media_type = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}.get(path.suffix.lower())
+    return FileResponse(path, media_type=media_type, headers={
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    })
 
 
 def _fashion_prompt(style: str, occasion: str, notes: str | None, has_style_reference: bool = False) -> str:
@@ -208,7 +406,7 @@ def generate_fabric_designs(
     def save_source(content: bytes, prefix: str) -> str:
         name = f"{prefix}-{uuid.uuid4().hex}.png"
         (storage_dir / name).write_bytes(content)
-        return str(request.base_url).rstrip("/") + f"/media/ai-designs/{user_id}/{name}"
+        return str(request.base_url).rstrip("/") + f"{settings.API_V1_PREFIX}/ai-designs/private-media/{user_id}/{name}"
 
     fabric_image_url = save_source(image_bytes, "fabric")
     style_reference_image_url = save_source(style_image_bytes, "style-reference") if style_image_bytes else None
@@ -223,7 +421,7 @@ def generate_fabric_designs(
             raise HTTPException(status_code=502, detail="AI image generation returned invalid output.") from exc
         filename = f"{uuid.uuid4().hex}.png"
         (storage_dir / filename).write_bytes(image_bytes)
-        image_url = str(request.base_url).rstrip("/") + f"/media/ai-designs/{user_id}/{filename}"
+        image_url = str(request.base_url).rstrip("/") + f"{settings.API_V1_PREFIX}/ai-designs/private-media/{user_id}/{filename}"
         row = AIDesign(
             user_id=user_id,
             image_url=image_url,
@@ -261,6 +459,11 @@ def generate_fabric_designs(
             description=f"AI fashion generation ({billed_images} image{'s' if billed_images != 1 else ''})",
             extra_data={"idempotency_key_hash": hashlib.sha256(idempotency_key.strip().encode()).hexdigest()},
         ))
+        from app.services.financial_ledger_service import record_wallet_expense
+        record_wallet_expense(db, reference=transaction_ref, source_type="ai_generation",
+            source_id=batch.id, owner_user_id=user_id, amount_kobo=charged_kobo,
+            revenue_account="platform_ai_generation_revenue",
+            description="Completed AI image generation wallet charge")
     response = DesignGenerationResponse(model=settings.OPENAI_IMAGE_MODEL, designs=urls)
     batch.status = "completed"
     batch.generated_count = len(urls)
@@ -298,7 +501,7 @@ def design_history(
     query = db.query(AIDesign).filter(AIDesign.user_id == current_user.id)
     if saved_only:
         query = query.filter(AIDesign.is_saved.is_(True))
-    return query.order_by(AIDesign.created_at.desc()).offset(offset).limit(limit).all()
+    return [_design_out(row) for row in query.order_by(AIDesign.created_at.desc()).offset(offset).limit(limit).all()]
 
 
 @router.patch("/history/{design_id}", response_model=AIDesignOut)
@@ -314,7 +517,7 @@ def update_design_history(
     design.is_saved = payload.is_saved
     db.commit()
     db.refresh(design)
-    return design
+    return _design_out(design)
 
 
 @router.delete("/history/{design_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -8,6 +8,7 @@ from alembic import context
 from app.core.config import settings
 from app.core.database import Base
 from app.models import User, Profile, Address, Measurement, Tailor, Wallet, WalletTransaction, OTPVerification, RefreshToken, Category, Product, ProductImage, Order, OrderItem, OrderStatusEvent, SellerApplication, ProductVariant, SellerAuditLog, AIDesign, SupportMessage, SubscriptionPlan, Subscription, Cart, CartItem, TailoringRequest, TailoringRequestEvent, Conversation, ConversationParticipant, ConversationMessage, MessageAttachment, MessageReceipt, Notification, MessagingWsTicket, PlatformSetting, ReferralCode, Referral, ReferralAward, AIGenerationBatch, AdminAuditLog
+from app.models import ProviderBankAccount, ProviderReceivable, ProviderPayoutEvent, CommissionSettlement, FinancialTransaction, FinancialPosting, FinancialRefund
 
 
 config = context.config

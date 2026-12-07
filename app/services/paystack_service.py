@@ -1,5 +1,7 @@
 import hashlib
 import hmac
+import re
+import time
 from typing import Any
 
 import httpx
@@ -15,7 +17,7 @@ def require_paystack_key() -> str:
     return key
 
 
-def paystack_request(method: str, path: str, *, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def paystack_request_data(method: str, path: str, *, payload: dict[str, Any] | None = None) -> Any:
     key = require_paystack_key()
     try:
         response = httpx.request(
@@ -33,15 +35,61 @@ def paystack_request(method: str, path: str, *, payload: dict[str, Any] | None =
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Unable to communicate with Paystack.") from exc
     if not isinstance(data, dict) or not data.get("status"):
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Paystack returned an unsuccessful response.")
-    result = data.get("data") or {}
+    return data.get("data")
+
+
+def paystack_request(method: str, path: str, *, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    result = paystack_request_data(method, path, payload=payload)
     if not isinstance(result, dict):
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Paystack returned an invalid response.")
     return result
 
 
-def verify_paystack_signature(raw_body: bytes, signature: str) -> bool:
-    if not signature:
+def verify_paystack_signature(raw_body: bytes, signature: str, *, legacy_signature: str | None = None,
+                              now: int | None = None) -> bool:
+    """Verify current timestamped Paystack-Signature or legacy x-paystack-signature."""
+    timestamp = None
+    candidates = []
+    for part in signature.split(","):
+        key, sep, value = part.strip().partition("=")
+        if not sep:
+            continue
+        if key == "t":
+            if timestamp is not None or not value.isdigit():
+                return False
+            timestamp = int(value)
+        elif key == "v1":
+            kid, colon, digest = value.partition(":")
+            if colon and kid.startswith("whk_") and re.fullmatch(r"[0-9a-f]{128}", digest):
+                candidates.append((kid, digest))
+    if timestamp is not None:
+        if not candidates:
+            return False
+        current = int(time.time()) if now is None else int(now)
+        if abs(current - timestamp) > settings.PAYSTACK_WEBHOOK_TOLERANCE_SECONDS:
+            return False
+        secret_map = {}
+        for item in (settings.PAYSTACK_WEBHOOK_SECRETS or "").split(","):
+            kid, sep, secret = item.strip().partition("=")
+            if sep and kid.startswith("whk_") and secret.startswith("whsec_"):
+                secret_map[kid] = secret
+        message = str(timestamp).encode() + b"." + raw_body
+        for kid, digest in candidates:
+            secret = secret_map.get(kid)
+            if not secret:
+                continue
+            expected = hmac.new(secret.encode("utf-8"), message, hashlib.sha512).hexdigest()
+            if hmac.compare_digest(expected, digest):
+                return True
         return False
-    key = require_paystack_key()
+    # Paystack continues to send this legacy, unsigned-timestamp format while a
+    # secret key is active. Keep accepting it during migration until deployed
+    # webhooks are confirmed to carry Paystack-Signature.
+    provided = legacy_signature or signature
+    if not re.fullmatch(r"[0-9a-f]{128}", provided or ""):
+        return False
+    key = settings.PAYSTACK_SECRET_KEY
+    if not key:
+        return False
     expected = hmac.new(key.encode("utf-8"), raw_body, hashlib.sha512).hexdigest()
-    return hmac.compare_digest(signature, expected)
+    return hmac.compare_digest(provided, expected)

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.rate_limit import enforce_subject_limit
 from app.dependencies.auth import get_current_user
 
 from app.models.user import User
@@ -42,6 +43,7 @@ from app.services.auth_service import (
     refresh_session,
     request_otp,
     verify_otp,
+    normalize_phone,
 )
 
 router = APIRouter()
@@ -110,9 +112,12 @@ def request_otp_endpoint(
         Never returns demo_otp.
     """
 
+    phone = normalize_phone(payload.phone_number)
+    enforce_subject_limit("otp-request-phone", phone,
+        limit=settings.RATE_LIMIT_OTP_REQUEST_PHONE_PER_HOUR, window_seconds=3600)
     demo_otp = request_otp(
         db=db,
-        phone_number=payload.phone_number,
+        phone_number=phone,
         purpose=payload.purpose,
         test_key=otp_test_key,
     )
@@ -151,9 +156,12 @@ def verify_otp_endpoint(
     ),
     db: Session = Depends(get_db),
 ):
+    phone = normalize_phone(payload.phone_number)
+    enforce_subject_limit("otp-verify-phone", phone,
+        limit=settings.RATE_LIMIT_OTP_VERIFY_PHONE_PER_15_MINUTES, window_seconds=900)
     verification_token, expires_in = verify_otp(
         db=db,
-        phone_number=payload.phone_number,
+        phone_number=phone,
         purpose=payload.purpose,
         code=payload.code,
         test_key=otp_test_key,
@@ -178,6 +186,8 @@ def register(
     payload: RegisterRequest,
     db: Session = Depends(get_db),
 ):
+    enforce_subject_limit("registration-phone", normalize_phone(payload.phone_number),
+        limit=settings.RATE_LIMIT_REGISTRATION_PHONE_PER_HOUR, window_seconds=3600)
     user = create_user(
         db=db,
         phone_number=payload.phone_number,
@@ -208,6 +218,8 @@ def login(
     payload: LoginRequest,
     db: Session = Depends(get_db),
 ):
+    enforce_subject_limit("login-phone", normalize_phone(payload.phone_number),
+        limit=settings.RATE_LIMIT_LOGIN_PHONE_PER_15_MINUTES, window_seconds=900)
     user, access_token, refresh_token = login_user(
         db=db,
         phone_number=payload.phone_number,
@@ -275,6 +287,8 @@ def password_reset_confirm(
     payload: PasswordResetConfirmRequest,
     db: Session = Depends(get_db),
 ):
+    enforce_subject_limit("password-reset-phone", normalize_phone(payload.phone_number),
+        limit=settings.RATE_LIMIT_PASSWORD_RESET_PHONE_PER_15_MINUTES, window_seconds=900)
     return confirm_password_reset(
         db=db,
         phone_number=payload.phone_number,

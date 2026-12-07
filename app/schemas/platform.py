@@ -32,9 +32,28 @@ class AIBillingConfig(BaseModel):
     price_kobo: int = Field(ge=0, le=100_000_000)
 
 
+class CommissionProgramConfig(BaseModel):
+    seller_rate_bps: int = Field(default=200, ge=0, le=10_000)
+    tailor_rate_bps: int = Field(default=300, ge=0, le=10_000)
+    fee_policy: str = Field(default="deduct_from_provider", pattern="^deduct_from_provider$")
+    collection_enabled: bool = False
+
+    @model_validator(mode="after")
+    def keep_collection_disabled_until_payment_rules_are_approved(self):
+        if self.collection_enabled:
+            raise ValueError("Commission collection remains disabled until the final fee policy is approved and payment flows are configured.")
+        return self
+
+
+class DiscoveryConfig(BaseModel):
+    nearby_radius_km: int = Field(default=50, ge=1, le=500)
+
+
 class PlatformConfig(BaseModel):
     ai_billing: AIBillingConfig
     referral_program: ReferralProgramConfig
+    commission_program: CommissionProgramConfig = Field(default_factory=CommissionProgramConfig)
+    discovery: DiscoveryConfig = Field(default_factory=DiscoveryConfig)
 
 
 class ReferralAwardOut(BaseModel):

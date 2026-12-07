@@ -3,12 +3,14 @@ from datetime import datetime, timedelta, timezone
 import bcrypt
 import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.api.v1.endpoints.auth import login as login_endpoint
 from app.core.database import Base
+from app.core.config import Settings, settings
 from app.core.security import hash_password, hash_token, verify_password
 from app.models.otp_verification import OTPVerification
 from app.models.refresh_token import RefreshToken
@@ -16,6 +18,7 @@ from app.models.user import User
 from app.models.wallet import Wallet
 from app.schemas.auth import LoginRequest
 from app.services import auth_service
+from app.services.sms.console import ConsoleSMSProvider
 
 
 @pytest.fixture
@@ -46,6 +49,8 @@ class _Sms:
 
 def _verified_registration(db, monkeypatch, phone="+2348000000001"):
     sms = _Sms()
+    monkeypatch.setattr(auth_service.settings, "OTP_DEMO_REGISTRATION_MODE", False)
+    monkeypatch.setattr(auth_service.settings, "OTP_TEST_MODE", False)
     monkeypatch.setattr(auth_service, "get_sms_provider", lambda: sms)
     auth_service.request_otp(db, phone, "registration")
     token, _ = auth_service.verify_otp(db, phone, "registration", sms.last_code)
@@ -122,6 +127,8 @@ def test_multibyte_password_over_bcrypt_byte_limit_is_a_validation_error(db, mon
 
 def test_otp_expiry_attempt_limit_and_one_time_verification(db, monkeypatch):
     sms = _Sms()
+    monkeypatch.setattr(auth_service.settings, "OTP_DEMO_REGISTRATION_MODE", False)
+    monkeypatch.setattr(auth_service.settings, "OTP_TEST_MODE", False)
     monkeypatch.setattr(auth_service, "generate_otp", lambda: "123456")
     monkeypatch.setattr(auth_service, "get_sms_provider", lambda: sms)
     auth_service.request_otp(db, "+2348000000001", "registration")
@@ -198,3 +205,93 @@ def test_reset_revokes_sessions_and_refresh_rotation_logout(db):
     assert all(row.revoked_at is not None for row in db.query(RefreshToken).filter_by(user_id=user.id))
     with pytest.raises(HTTPException):
         auth_service.refresh_session(db, new_token)
+
+
+def test_demo_otp_is_returned_only_in_explicit_development_registration(db, monkeypatch):
+    monkeypatch.setattr(settings, "OTP_DEMO_REGISTRATION_MODE", True)
+    monkeypatch.setattr(settings, "OTP_TEST_MODE", False)
+    monkeypatch.setattr(settings, "OTP_TEST_CODE", "654321")
+
+    demo_code = auth_service.request_otp(
+        db, "+2348000000004", "registration"
+    )
+
+    assert demo_code == "654321"
+    challenge = db.query(OTPVerification).filter_by(
+        phone_number="+2348000000004", purpose="registration"
+    ).one()
+    assert challenge.is_demo is True
+    verification_token, _ = auth_service.verify_otp(
+        db, "+2348000000004", "registration", demo_code
+    )
+    monkeypatch.setattr(settings, "OTP_DEMO_REGISTRATION_MODE", False)
+    created = auth_service.create_user(
+        db, "+2348000000004", "StrongPassword123!", verification_token
+    )
+    assert created.is_phone_verified is False
+
+    with pytest.raises(HTTPException) as reset_error:
+        auth_service.request_otp(db, "+2348000000004", "password_reset")
+    assert reset_error.value.status_code == 503
+
+
+def test_demo_otp_cannot_be_enabled_when_debug_is_disabled():
+    with pytest.raises(ValidationError, match="OTP_DEMO_REGISTRATION_MODE"):
+        Settings(
+            DATABASE_URL="sqlite://",
+            JWT_SECRET_KEY="test-only-secret",
+            DEBUG=False,
+            OTP_DEMO_REGISTRATION_MODE=True,
+        )
+
+
+def test_test_otp_cannot_be_enabled_when_debug_is_disabled():
+    with pytest.raises(ValidationError, match="OTP_TEST_MODE"):
+        Settings(
+            DATABASE_URL="sqlite://",
+            JWT_SECRET_KEY="test-only-secret",
+            DEBUG=False,
+            OTP_TEST_MODE=True,
+            OTP_TEST_KEY="private-test-key",
+        )
+
+
+def test_internal_test_otp_does_not_mark_phone_verified(db, monkeypatch):
+    monkeypatch.setattr(settings, "OTP_TEST_MODE", True)
+    monkeypatch.setattr(settings, "OTP_TEST_KEY", "private-test-key")
+    monkeypatch.setattr(settings, "OTP_TEST_CODE", "123456")
+    monkeypatch.setattr(settings, "OTP_DEMO_REGISTRATION_MODE", False)
+
+    assert auth_service.request_otp(
+        db, "+2348000000006", "registration", test_key="private-test-key"
+    ) is None
+    challenge = db.query(OTPVerification).filter_by(
+        phone_number="+2348000000006", purpose="registration"
+    ).one()
+    assert challenge.is_demo is True
+    token, _ = auth_service.verify_otp(
+        db,
+        "+2348000000006",
+        "registration",
+        "123456",
+        test_key="private-test-key",
+    )
+    created = auth_service.create_user(
+        db, "+2348000000006", "StrongPassword123!", token
+    )
+    assert created.is_phone_verified is False
+
+
+def test_unconfigured_console_sms_fails_without_logging_the_otp(db, monkeypatch, caplog):
+    monkeypatch.setattr(settings, "OTP_DEMO_REGISTRATION_MODE", False)
+    monkeypatch.setattr(settings, "OTP_TEST_MODE", False)
+    monkeypatch.setattr(auth_service, "get_sms_provider", ConsoleSMSProvider)
+
+    with pytest.raises(HTTPException) as unavailable:
+        auth_service.request_otp(db, "+2348000000005", "registration")
+
+    assert unavailable.value.status_code == 503
+    assert db.query(OTPVerification).filter_by(
+        phone_number="+2348000000005", consumed_at=None
+    ).count() == 0
+    assert not caplog.records

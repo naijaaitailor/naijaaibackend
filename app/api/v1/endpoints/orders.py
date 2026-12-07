@@ -14,6 +14,8 @@ from app.models.user import User
 from app.models.messaging import Notification
 from app.models.seller_marketplace import ProductVariant, SellerApplication
 from app.schemas.orders import OrderCreate, OrderOut, StatusUpdate
+from app.schemas.refunds import RefundRequestIn
+from app.services.refund_service import create_refund_request
 
 router = APIRouter()
 
@@ -112,6 +114,16 @@ def get_order(order_id: int, db: Session = Depends(get_db), user: User = Depends
     if user.id not in (row.customer_id, row.seller_id) and not user.is_admin: raise HTTPException(403, "You cannot view this order.")
     return row
 
+
+@router.post("/{order_id}/refund-requests", status_code=201)
+def request_order_refund(order_id: int, payload: RefundRequestIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    row = create_refund_request(db, source_type="marketplace_order", source_id=order_id,
+        customer_id=user.id, amount_kobo=payload.amount_kobo,
+        idempotency_key=payload.idempotency_key, reason=payload.reason)
+    db.commit()
+    return {"id": row.id, "reference": row.reference, "amount_kobo": row.amount_kobo,
+        "status": row.status, "message": "Refund request sent for administrator review."}
+
 @router.patch("/{order_id}/status", response_model=OrderOut)
 def update_order_status(order_id: int, payload: StatusUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = db.query(Order).filter(Order.id == order_id).with_for_update().first()
@@ -122,7 +134,9 @@ def update_order_status(order_id: int, payload: StatusUpdate, db: Session = Depe
         if checkout is None or checkout.status != "success":
             raise HTTPException(409, "This order cannot be managed until the shared checkout is paid and verified.")
     seller_steps = {"pending": {"accepted", "declined"}, "accepted": {"processing", "cancelled"}, "processing": {"ready", "cancelled"}, "ready": {"shipped", "delivered"}, "shipped": {"delivered"}}
-    customer_steps = {"pending": {"cancelled"}}
+    # The customer, rather than the seller, confirms delivery before funds are
+    # released to withdrawable earnings.
+    customer_steps = {"pending": {"cancelled"}, "delivered": {"completed"}}
     if user.id == row.seller_id or user.is_admin:
         if user.id == row.seller_id and not user.is_admin and not db.query(SellerApplication.id).filter(SellerApplication.user_id == user.id, SellerApplication.status == "approved").first():
             raise HTTPException(403, "An approved seller account is required to manage orders.")
@@ -146,5 +160,19 @@ def update_order_status(order_id: int, payload: StatusUpdate, db: Session = Depe
                 else:
                     product = db.query(Product).filter(Product.id == item.product_id).with_for_update().first()
                     if product: product.stock_quantity += item.quantity
+    if payload.status == "completed":
+        if row.payment_status != "success":
+            raise HTTPException(409, "Only a paid order can release provider earnings.")
+        from app.models.commission import CommissionRecord
+        from app.services.financial_ledger_service import release_provider_earnings
+        commission = db.query(CommissionRecord).filter_by(source_type="marketplace_order", source_id=row.id).with_for_update().first()
+        if commission is None:
+            raise HTTPException(409, "This legacy order has no frozen commission snapshot and cannot release earnings automatically.")
+        release_provider_earnings(db, source_type="marketplace_order", source_id=row.id,
+            provider_user_id=row.seller_id,
+            net_kobo=commission.gross_kobo - commission.commission_kobo,
+            commission_kobo=commission.commission_kobo,
+            payment_source_type="marketplace_checkout" if checkout_link else "marketplace_order",
+            payment_source_id=checkout_link.checkout_id if checkout_link else row.id)
     db.commit()
     return db.query(Order).options(joinedload(Order.items), joinedload(Order.events)).filter(Order.id == row.id).one()

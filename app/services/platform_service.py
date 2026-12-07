@@ -11,7 +11,16 @@ from app.schemas.platform import PlatformConfig
 
 
 DEFAULT_CONFIG = {
-    "ai_billing": {"free_quota": 5, "price_kobo": 10_000},
+    # Existing behavior counts successful output images for the account's
+    # lifetime; keep that quota period while increasing the default allowance.
+    "ai_billing": {"free_quota": 20, "price_kobo": 10_000},
+    "commission_program": {
+        "seller_rate_bps": 200,
+        "tailor_rate_bps": 300,
+        "fee_policy": "deduct_from_provider",
+        "collection_enabled": False,
+    },
+    "discovery": {"nearby_radius_km": 50},
     "referral_program": {
         "enabled": True,
         "eligibility_event": "verified_registration",
@@ -34,6 +43,8 @@ def get_platform_config(db: Session) -> dict:
     row = db.query(PlatformSetting).filter(PlatformSetting.key == "platform_config").first()
     value = {**DEFAULT_CONFIG, **(row.value if row else {})}
     value["ai_billing"] = {**DEFAULT_CONFIG["ai_billing"], **value.get("ai_billing", {})}
+    value["commission_program"] = {**DEFAULT_CONFIG["commission_program"], **value.get("commission_program", {})}
+    value["discovery"] = {**DEFAULT_CONFIG["discovery"], **value.get("discovery", {})}
     value["referral_program"] = {**DEFAULT_CONFIG["referral_program"], **value.get("referral_program", {})}
     return value
 

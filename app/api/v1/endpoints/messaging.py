@@ -10,6 +10,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
@@ -22,6 +23,7 @@ from app.models.messaging import Conversation, ConversationMessage, Conversation
 from app.models.profile import Profile
 from app.models.tailor import Tailor
 from app.models.tailoring_request import TailoringRequest
+from app.models.tailoring_pricing import TailoringQuotation
 from app.models.user import User
 from app.schemas.messaging import ConversationCreate, ConversationOut, ConversationStatusUpdate, MessageCreate, MessageOut, NotificationOut, WsTicketOut
 from app.services.messaging import presence_hub
@@ -31,7 +33,26 @@ _send_times: dict[int, deque[float]] = defaultdict(deque)
 _ALLOWED_FILES = {
     "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
     "application/pdf": ".pdf", "text/plain": ".txt",
+    "audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/mpeg": ".mp3",
+    "audio/wav": ".wav", "audio/ogg": ".ogg", "audio/webm": ".webm",
+    "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
 }
+
+
+def _valid_attachment_signature(content_type: str, contents: bytes) -> bool:
+    if content_type == "image/jpeg": return contents.startswith(b"\xff\xd8\xff")
+    if content_type == "image/png": return contents.startswith(b"\x89PNG\r\n\x1a\n")
+    if content_type == "image/webp": return contents[:4] == b"RIFF" and contents[8:12] == b"WEBP"
+    if content_type == "application/pdf": return contents.startswith(b"%PDF-")
+    if content_type == "text/plain": return b"\x00" not in contents
+    if content_type in {"audio/mp4", "audio/x-m4a", "video/mp4", "video/quicktime"}:
+        return len(contents) >= 12 and contents[4:8] == b"ftyp"
+    if content_type == "audio/mpeg":
+        return contents.startswith(b"ID3") or (len(contents) > 1 and contents[0] == 0xFF and contents[1] & 0xE0 == 0xE0)
+    if content_type == "audio/wav": return len(contents) >= 12 and contents[:4] == b"RIFF" and contents[8:12] == b"WAVE"
+    if content_type in {"audio/ogg", "audio/webm"}: return contents.startswith(b"OggS") or contents.startswith(bytes.fromhex("1a45dfa3"))
+    if content_type in {"video/webm"}: return contents.startswith(bytes.fromhex("1a45dfa3"))
+    return False
 
 
 def _ensure_access(db: Session, conversation_id: int, user: User) -> Conversation:
@@ -73,7 +94,7 @@ def _message_out(db: Session, message: ConversationMessage) -> dict:
     if message.attachment_id:
         file = db.query(MessageAttachment).filter(MessageAttachment.id == message.attachment_id).first()
         if file:
-            attachment = {"id": file.id, "name": file.original_name, "content_type": file.content_type, "size_bytes": file.size_bytes, "url": f"/api/v1/messaging/attachments/{file.id}"}
+            attachment = {"id": file.id, "name": file.original_name, "content_type": file.content_type, "size_bytes": file.size_bytes, "duration_ms": file.duration_ms, "url": f"/api/v1/messaging/attachments/{file.id}"}
     return {
         "id": message.id, "conversation_id": message.conversation_id, "sender_id": message.sender_id,
         "sender_name": _public_name(sender) if sender else "Account", "body": message.body,
@@ -268,6 +289,87 @@ async def get_conversation(conversation_id: int, db: Session = Depends(get_db), 
     return item
 
 
+@router.get("/conversations/{conversation_id}/order-assistant")
+def order_assistant_status(conversation_id: int, language: str = Query(default="en", pattern="^(en|ha)$"), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Provide verified status facts to participants without inventing missing data."""
+    conversation = _ensure_access(db, conversation_id, user)
+    if conversation.conversation_type != "order":
+        raise HTTPException(status_code=409, detail="This assistant is available inside order conversations.")
+    if conversation.order_id is not None:
+        order = db.query(Order).filter_by(id=conversation.order_id).first()
+        if order is None:
+            raise HTTPException(status_code=404, detail="The linked order is no longer available.")
+        result = {
+            "source": "marketplace_order", "order_number": order.order_number,
+            "status": order.status, "payment_status": order.payment_status,
+            "payment_amount_kobo": int(order.total * 100) if order.payment_status == "success" else None,
+            "delivery_address": order.delivery_address,
+            "estimated_completion_at": None,
+            "quotation_amount_kobo": None, "quotation_status": None,
+            "measurement_status": "not_applicable", "progress_stage": order.status,
+            "delivery_status": order.status,
+            "pending_actions": (["seller confirmation"] if order.status == "pending" else []),
+            "missing_information": ["estimated completion date is not recorded"],
+            "human_support_available": True,
+        }
+        result["summary"] = _order_assistant_summary(result, language)
+        return result
+    tailoring_request = db.query(TailoringRequest).filter_by(id=conversation.tailoring_request_id).first()
+    if tailoring_request is None:
+        raise HTTPException(status_code=404, detail="The linked tailoring request is no longer available.")
+    quote = db.query(TailoringQuotation).filter_by(tailoring_request_id=tailoring_request.id).order_by(TailoringQuotation.version.desc()).first()
+    pending_actions = []
+    if not quote or quote.status == "pending": pending_actions.append("customer quotation response")
+    if tailoring_request.payment_status != "success" and quote and quote.status == "accepted": pending_actions.append("payment")
+    if tailoring_request.payment_status == "success" and not tailoring_request.measurement_id: pending_actions.append("measurements")
+    if tailoring_request.progress_stage in {"ready_for_collection", "ready_for_delivery"}: pending_actions.append("customer completion confirmation")
+    result = {
+        "source": "tailoring_request", "order_number": tailoring_request.request_number,
+        "status": tailoring_request.status, "payment_status": tailoring_request.payment_status,
+        "payment_amount_kobo": tailoring_request.payment_amount_kobo,
+        "quotation_status": quote.status if quote else "pending",
+        "quotation_amount_kobo": quote.amount_kobo if quote else None,
+        "measurement_status": "provided" if tailoring_request.measurement_id else "pending",
+        "delivery_address": tailoring_request.delivery_address,
+        "delivery_status": "ready" if tailoring_request.progress_stage in {"ready_for_collection", "ready_for_delivery"} else "in_progress" if tailoring_request.progress_stage else "not_started",
+        "progress_stage": tailoring_request.progress_stage or tailoring_request.status,
+        "estimated_completion_at": tailoring_request.estimated_completion_at,
+        "pending_actions": pending_actions,
+        "missing_information": [] if tailoring_request.estimated_completion_at else ["estimated completion date is not recorded"],
+        "human_support_available": True,
+    }
+    result["summary"] = _order_assistant_summary(result, language)
+    return result
+
+
+class OrderAssistantQuestion(BaseModel):
+    question: str = Field(min_length=2, max_length=500)
+    language: str = Field(default="en", pattern="^(en|ha)$")
+
+
+def _order_assistant_summary(facts: dict, language: str) -> str:
+    status = str(facts.get("progress_stage") or facts.get("status") or "unknown").replace("_", " ")
+    payment = facts.get("payment_status", "unknown")
+    eta = facts.get("estimated_completion_at")
+    eta_text = f" Estimated completion: {eta.isoformat() if hasattr(eta, 'isoformat') else eta}." if eta else ""
+    quote = facts.get("quotation_amount_kobo")
+    quote_text = f" Accepted quotation: NGN {quote / 100:.2f}." if quote is not None else ""
+    if language == "ha":
+        return f"Oda {facts['order_number']} tana mataki: {status}. Matsayin biya: {payment}.{quote_text}{eta_text} " + ("Akwai matakan da suke jiran ku." if facts.get("pending_actions") else "Babu wani mataki da yake jiran ku a yanzu.")
+    return f"Order {facts['order_number']} is at {status}. Payment status: {payment}.{quote_text}{eta_text} " + ("There are pending actions." if facts.get("pending_actions") else "There are no pending actions right now.")
+
+
+@router.post("/conversations/{conversation_id}/order-assistant")
+def ask_order_assistant(conversation_id: int, payload: OrderAssistantQuestion, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    # This deterministic tool-backed answer reads only the linked, authorized
+    # order. No model receives unrestricted database access or can mutate it.
+    facts = order_assistant_status(conversation_id, payload.language, db, user)
+    facts["question"] = payload.question
+    facts["answer"] = facts["summary"]
+    facts["provider"] = "deterministic_fallback"
+    return facts
+
+
 @router.patch("/conversations/{conversation_id}", response_model=ConversationOut)
 def update_conversation(conversation_id: int, payload: ConversationStatusUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = _ensure_access(db, conversation_id, user)
@@ -310,33 +412,29 @@ async def mark_read(conversation_id: int, up_to_message_id: int | None = Query(d
 
 
 @router.post("/conversations/{conversation_id}/attachments", status_code=201)
-async def upload_attachment(conversation_id: int, file: UploadFile = File(...), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+async def upload_attachment(conversation_id: int, file: UploadFile = File(...), duration_ms: int | None = Query(default=None, ge=0, le=600_000), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _ensure_access(db, conversation_id, user)
     content_type = (file.content_type or "").split(";")[0].strip().lower()
     extension = _ALLOWED_FILES.get(content_type)
     if not extension:
-        raise HTTPException(status_code=415, detail="Only JPEG, PNG, WebP, PDF and plain text files are supported.")
-    contents = await file.read(settings.MESSAGE_ATTACHMENT_MAX_BYTES + 1)
-    if not contents or len(contents) > settings.MESSAGE_ATTACHMENT_MAX_BYTES:
+        raise HTTPException(status_code=415, detail="This image, audio, video or document format is not supported.")
+    max_bytes = settings.MESSAGE_VIDEO_MAX_BYTES if content_type.startswith("video/") else settings.MESSAGE_AUDIO_MAX_BYTES if content_type.startswith("audio/") else settings.MESSAGE_ATTACHMENT_MAX_BYTES
+    contents = await file.read(max_bytes + 1)
+    if not contents or len(contents) > max_bytes:
         raise HTTPException(status_code=413, detail="Attachment is empty or exceeds the configured size limit.")
-    valid = ((content_type == "image/jpeg" and contents.startswith(b"\xff\xd8\xff")) or
-             (content_type == "image/png" and contents.startswith(b"\x89PNG\r\n\x1a\n")) or
-             (content_type == "image/webp" and contents[:4] == b"RIFF" and contents[8:12] == b"WEBP") or
-             (content_type == "application/pdf" and contents.startswith(b"%PDF-")) or
-             (content_type == "text/plain" and b"\x00" not in contents))
-    if not valid:
+    if not _valid_attachment_signature(content_type, contents):
         raise HTTPException(status_code=415, detail="The file content does not match its declared type.")
     safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", Path(file.filename or "attachment").name)[:255] or "attachment"
     storage_key = f"{uuid.uuid4().hex}{extension}"
     directory = settings.PRIVATE_MESSAGE_STORAGE_DIR.resolve()
-    public_media = Path("media").resolve()
+    public_media = settings.PUBLIC_MEDIA_STORAGE_DIR.resolve()
     if directory == public_media or public_media in directory.parents:
         raise HTTPException(status_code=500, detail="Private attachment storage must be outside the public media directory.")
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / storage_key
     path.write_bytes(contents)
     row = MessageAttachment(conversation_id=conversation_id, uploaded_by_id=user.id, storage_key=storage_key,
-                            original_name=safe_name, content_type=content_type, size_bytes=len(contents))
+                            original_name=safe_name, content_type=content_type, size_bytes=len(contents), duration_ms=duration_ms)
     try:
         db.add(row)
         db.commit()
@@ -345,7 +443,7 @@ async def upload_attachment(conversation_id: int, file: UploadFile = File(...), 
         db.rollback()
         path.unlink(missing_ok=True)
         raise
-    return {"id": row.id, "name": row.original_name, "content_type": row.content_type, "size_bytes": row.size_bytes}
+    return {"id": row.id, "name": row.original_name, "content_type": row.content_type, "size_bytes": row.size_bytes, "duration_ms": row.duration_ms}
 
 
 @router.get("/attachments/{attachment_id}")

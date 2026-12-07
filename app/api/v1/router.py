@@ -19,6 +19,10 @@ from app.api.v1.endpoints import (
     admin_dashboard,
     referrals,
     marketplace_checkout,
+    family_members,
+    tailoring_pricing,
+    commissions,
+    provider_finance,
 )
 
 router = APIRouter()
@@ -44,6 +48,12 @@ router.include_router(
     measurements.router,
     prefix="/measurements",
     tags=["Measurements"],
+)
+
+router.include_router(
+    family_members.router,
+    prefix="/family-members",
+    tags=["Family members"],
 )
 
 router.include_router(
@@ -74,6 +84,9 @@ router.include_router(messaging.router, prefix="/messaging", tags=["Messaging"])
 router.include_router(admin_dashboard.router, prefix="/admin", tags=["Administrator dashboard"])
 router.include_router(referrals.router, prefix="/referrals", tags=["Referrals and rewards"])
 router.include_router(marketplace_checkout.router, prefix="/marketplace/checkout", tags=["Marketplace checkout"])
+router.include_router(tailoring_pricing.router, prefix="/tailoring-pricing", tags=["Tailoring pricing and quotations"])
+router.include_router(commissions.router, prefix="/commissions", tags=["Commissions and provider earnings"])
+router.include_router(provider_finance.router, prefix="/provider-finances", tags=["Provider bank accounts"])
 
 
 

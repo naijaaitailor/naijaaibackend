@@ -127,6 +127,10 @@ def _confirm_paystack_success(db: Session, checkout: MarketplaceCheckout, data: 
             checkout.payment_metadata = {**(checkout.payment_metadata or {}), "late_success": True, "refund_reason": "inventory_unavailable"}
             for order in orders:
                 order.payment_status = "refund_pending"
+            from app.services.financial_ledger_service import record_unallocated_external_payment
+            record_unallocated_external_payment(db, reference=checkout.reference,
+                source_type="marketplace_checkout", source_id=checkout.id,
+                amount_kobo=checkout.amount_kobo, reason="inventory_unavailable")
             return checkout
         for product, variant, qty in locked:
             if variant:
@@ -136,11 +140,34 @@ def _confirm_paystack_success(db: Session, checkout: MarketplaceCheckout, data: 
     elif checkout.status not in {"pending", "initializing"}:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This checkout cannot be marked paid.")
 
+    allocations = []
+    from app.models.commission import CommissionRecord
+    from app.services.commission_service import snapshot_order_commission
     for order in orders:
         order.payment_status = "success"
+        commission = db.query(CommissionRecord).filter_by(source_type="marketplace_order", source_id=order.id).with_for_update().first()
+        if commission is None:
+            commission = snapshot_order_commission(db, order)
+        order_gross_kobo = naira_to_kobo(Decimal(str(order.total)))
+        if order_gross_kobo != commission.gross_kobo:
+            raise HTTPException(status_code=409, detail="Order payment and frozen commission bases do not reconcile.")
+        allocations.append({"provider_user_id": order.seller_id, "gross_kobo": order_gross_kobo,
+                            "commission_kobo": commission.commission_kobo})
+        from app.services.commission_service import mark_commission_paid
+        mark_commission_paid(db, source_type="marketplace_order", source_id=order.id)
         if late_payment:
             order.status = "pending"
             db.add(OrderStatusEvent(order_id=order.id, actor_id=checkout.customer_id, status="pending", note="Late payment confirmed and inventory reacquired."))
+    from app.services.financial_ledger_service import record_order_payment_allocation
+    try:
+        provider_fee_kobo = int(data.get("fees") or 0)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="Paystack returned an invalid processing fee.") from exc
+    if provider_fee_kobo < 0 or provider_fee_kobo > checkout.amount_kobo:
+        raise HTTPException(status_code=409, detail="Paystack processing fee does not reconcile to the checkout amount.")
+    record_order_payment_allocation(db, payment_reference=checkout.reference, customer_id=checkout.customer_id,
+        allocations=allocations, payment_method="paystack", source_type="marketplace_checkout",
+        source_id=checkout.id, total_kobo=checkout.amount_kobo, processing_fee_kobo=provider_fee_kobo)
     checkout.status = "success"
     checkout.paid_at = _parse_paid_at(data.get("paid_at")) or _utc_now()
     checkout.payment_metadata = {
@@ -336,6 +363,9 @@ def _create_checkout(db: Session, customer: User, *, delivery_address: str, paym
         )
         db.add(order)
         db.flush()
+        # Freeze the provider's commission rate before wallet or Paystack payment.
+        from app.services.commission_service import snapshot_order_commission
+        snapshot_order_commission(db, order)
         db.add(MarketplaceCheckoutOrder(checkout_id=checkout.id, order_id=order.id))
         for product, variant, quantity, unit_price in items:
             if variant:
@@ -402,8 +432,25 @@ def pay_with_wallet(db: Session, customer: User, *, delivery_address: str, idemp
         checkout.status = "success"
         checkout.paid_at = _utc_now()
         checkout.payment_metadata = {**(checkout.payment_metadata or {}), "provider": "wallet", "wallet_transaction_id": transaction.id}
+        allocations = []
+        from app.models.commission import CommissionRecord
+        from app.services.commission_service import snapshot_order_commission
         for order in _linked_orders(db, checkout):
             order.payment_status = "success"
+            commission = db.query(CommissionRecord).filter_by(source_type="marketplace_order", source_id=order.id).with_for_update().first()
+            if commission is None:
+                commission = snapshot_order_commission(db, order)
+            order_gross_kobo = naira_to_kobo(Decimal(str(order.total)))
+            if order_gross_kobo != commission.gross_kobo:
+                raise HTTPException(status_code=409, detail="Order payment and frozen commission bases do not reconcile.")
+            allocations.append({"provider_user_id": order.seller_id, "gross_kobo": order_gross_kobo,
+                                "commission_kobo": commission.commission_kobo})
+            from app.services.commission_service import mark_commission_paid
+            mark_commission_paid(db, source_type="marketplace_order", source_id=order.id)
+        from app.services.financial_ledger_service import record_order_payment_allocation
+        record_order_payment_allocation(db, payment_reference=checkout.reference, customer_id=customer.id,
+            allocations=allocations, payment_method="wallet", source_type="marketplace_checkout",
+            source_id=checkout.id, total_kobo=checkout.amount_kobo)
         _clear_customer_cart(db, customer.id)
         db.commit()
     except Exception:

@@ -36,7 +36,8 @@ def test_tailor_application_validation_status_and_admin_approval():
             incomplete = client.post("/api/v1/tailors/register", headers=headers, json={"business_name": "Needle House"})
             assert incomplete.status_code == 422
             created = client.post("/api/v1/tailors/register", headers=headers, json={
-                "business_name": "Needle House", "state": "Lagos", "lga": "Ikeja", "bio": "Custom clothing"
+                "business_name": "Needle House", "state": "Lagos", "lga": "Ikeja", "bio": "Custom clothing",
+                "address": "Private street 12"
             })
             assert created.status_code == 201, created.text
             assert created.json()["is_active"] is False
@@ -52,7 +53,10 @@ def test_tailor_application_validation_status_and_admin_approval():
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
             assert approved.status_code == 200 and approved.json()["is_active"] is True
-            assert len(client.get("/api/v1/tailors").json()) == 1
+            public_list = client.get("/api/v1/tailors?q=needle")
+            assert len(public_list.json()) == 1
+            assert "address" not in public_list.json()[0]
+            assert public_list.json()[0]["business_name"] == "Needle House"
     finally:
         app.dependency_overrides.pop(get_db, None)
         Base.metadata.drop_all(engine)

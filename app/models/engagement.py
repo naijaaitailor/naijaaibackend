@@ -20,6 +20,21 @@ class AIDesign(Base, TimestampMixin):
     is_saved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
+class AIGarmentVideoJob(Base, TimestampMixin):
+    __tablename__ = "ai_garment_video_jobs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_reference: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    design_id: Mapped[int | None] = mapped_column(ForeignKey("ai_designs.id", ondelete="SET NULL"), index=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="queued", index=True)
+    progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    provider: Mapped[str | None] = mapped_column(String(80))
+    provider_job_id: Mapped[str | None] = mapped_column(String(180))
+    result_video_url: Mapped[str | None] = mapped_column(String(1000))
+    failure_code: Mapped[str | None] = mapped_column(String(80))
+    failure_message: Mapped[str | None] = mapped_column(String(500))
+
+
 class SupportMessage(Base, TimestampMixin):
     __tablename__ = "support_messages"
 

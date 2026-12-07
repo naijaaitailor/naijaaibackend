@@ -214,6 +214,7 @@ def request_otp(
     verification = OTPVerification(
         phone_number=phone_number,
         purpose=purpose,
+        is_demo=is_demo_registration or settings.OTP_TEST_MODE,
         code_hash=hash_otp(otp),
         attempts=0,
         max_attempts=settings.OTP_MAX_ATTEMPTS,
@@ -237,7 +238,10 @@ def request_otp(
             # Invalidate the challenge if the SMS provider fails.
             verification.consumed_at = datetime.now(timezone.utc)
             db.commit()
-            raise
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="OTP delivery is unavailable. Configure an SMS provider or enable development demo registration.",
+            ) from None
 
     # Only demo registration exposes the OTP in the API response.
     return otp if is_demo_registration else None
@@ -408,7 +412,9 @@ def create_user(
             role_customer=True,
             role_tailor=False,
             is_active=True,
-            is_phone_verified=True,
+            # Demo registration confirms only receipt of a demo code; it does
+            # not prove ownership of the phone number.
+            is_phone_verified=not verification.is_demo,
             email=email.strip().lower() if email else None,
         )
 

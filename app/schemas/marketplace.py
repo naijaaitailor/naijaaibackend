@@ -1,9 +1,9 @@
-from pydantic import BaseModel, Field, ConfigDict, HttpUrl
+from pydantic import BaseModel, Field, ConfigDict, HttpUrl, field_validator
 
 class CategoryCreate(BaseModel):
     name: str = Field(min_length=2, max_length=100)
     slug: str = Field(min_length=2, max_length=120, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-    description: str | None = None
+    description: str = Field(min_length=10, max_length=3000)
 
 class CategoryOut(CategoryCreate):
     id: int
@@ -18,6 +18,14 @@ class ProductCreate(BaseModel):
     stock_quantity: int = Field(ge=0)
     condition: str = Field(default="new", pattern="^(new|used)$")
     currency: str = Field(default="NGN", min_length=3, max_length=3)
+
+    @field_validator("description")
+    @classmethod
+    def nonblank_description(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 10:
+            raise ValueError("Provide at least 10 characters describing the product.")
+        return value
 
 class ProductUpdate(BaseModel):
     category_id: int | None = None

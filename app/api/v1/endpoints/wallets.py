@@ -132,6 +132,16 @@ def credit_verified_paystack_transaction(
         "paid_at": paystack_data.get("paid_at"),
     }
 
+    from app.services.financial_ledger_service import record_wallet_funding
+    record_wallet_funding(db, reference=reference, transaction_id=tx.id,
+        owner_user_id=tx.user_id, amount_kobo=tx.amount_kobo)
+    from app.services.financial_ledger_service import record_paystack_processing_fee
+    fee_kobo = int(paystack_data.get("fees") or 0)
+    if fee_kobo < 0 or fee_kobo > tx.amount_kobo:
+        raise HTTPException(409, "Paystack fee does not reconcile to the verified funding amount.")
+    record_paystack_processing_fee(db, reference=reference, source_type="wallet_funding",
+        source_id=tx.id, fee_kobo=fee_kobo)
+
     db.commit()
 
     return {
@@ -308,6 +318,11 @@ def pay_from_wallet(
             description=payload.description,
             reference=payload.reference,
         )
+        from app.services.financial_ledger_service import record_wallet_expense
+        record_wallet_expense(db, reference=tx.reference, source_type="wallet_payment",
+            source_id=tx.id, owner_user_id=current_user.id, amount_kobo=tx.amount_kobo,
+            revenue_account="unallocated_wallet_payment_clearing",
+            description="Wallet payment awaiting linked order allocation")
         db.commit()
         db.refresh(tx)
     except Exception:
@@ -358,9 +373,10 @@ async def paystack_webhook(
     db: Session = Depends(get_db),
 ):
     raw_body = await request.body()
-    signature = request.headers.get("x-paystack-signature", "")
+    signature = request.headers.get("paystack-signature", "")
+    legacy_signature = request.headers.get("x-paystack-signature", "")
 
-    if not verify_paystack_signature(raw_body, signature):
+    if not verify_paystack_signature(raw_body, signature, legacy_signature=legacy_signature):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid Paystack webhook signature.",
@@ -374,7 +390,26 @@ async def paystack_webhook(
             detail="Invalid webhook JSON.",
         ) from exc
 
-    if event.get("event") != "charge.success":
+    event_name = str(event.get("event", ""))
+    if event_name.startswith("transfer."):
+        try:
+            from app.services.provider_payout_service import apply_verified_transfer_state
+            row = apply_verified_transfer_state(db, event=event_name, data=event.get("data") or {})
+            db.commit()
+            return {"received": True, "processed": True, "settlement_id": row.id, "status": row.status}
+        except Exception:
+            db.rollback()
+            raise
+    if event_name.startswith("refund."):
+        try:
+            from app.services.refund_service import apply_paystack_refund_event
+            refund = apply_paystack_refund_event(db, event=event_name, data=event.get("data") or {})
+            db.commit()
+            return {"received": True, "processed": True, "refund_id": refund.id, "status": refund.status}
+        except Exception:
+            db.rollback()
+            raise
+    if event_name != "charge.success":
         return {"received": True, "processed": False}
 
     data = event.get("data") or {}

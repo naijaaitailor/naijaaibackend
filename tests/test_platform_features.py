@@ -103,7 +103,7 @@ def test_referral_milestones_are_unique_and_15_referral_choice_is_granted(db):
 
 def test_referral_config_defaults_and_validation(db):
     config = PlatformConfig.model_validate(DEFAULT_CONFIG)
-    assert config.ai_billing.free_quota == 5
+    assert config.ai_billing.free_quota == 20
     assert config.ai_billing.price_kobo == 10_000
     assert [row.count for row in config.referral_program.milestones] == [1, 2, 3, 15]
     with pytest.raises(ValueError):
@@ -118,7 +118,7 @@ def test_referral_config_defaults_and_validation(db):
 
 def test_ai_generation_charges_once_after_free_quota_and_failed_provider_is_not_billed(db, monkeypatch, tmp_path):
     user = _user(db, 77)
-    for index in range(5):
+    for index in range(20):
         db.add(AIDesign(user_id=user.id, image_url=f"/existing/{index}.png", style="agbada", occasion="wedding", model="test-model", is_saved=False))
     db.commit()
     monkeypatch.setattr(ai_designs.settings, "OPENAI_API_KEY", "test-provider-key")
@@ -169,7 +169,7 @@ def test_ai_generation_charges_once_after_free_quota_and_failed_provider_is_not_
     assert failed.value.status_code == 503
     assert db.query(Wallet).filter_by(user_id=user.id).one().balance_kobo == 490_000
     pricing = ai_designs.get_generation_pricing(db, user)
-    assert pricing["successful_generations"] == 6
+    assert pricing["successful_generations"] == 21
     assert pricing["free_remaining"] == 0
     assert pricing["next_generation_cost_kobo"] == 10_000
     failed_batch = db.query(ai_designs.AIGenerationBatch).filter_by(user_id=user.id, idempotency_key="billing-key-002").one()

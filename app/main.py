@@ -1,11 +1,11 @@
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.router import router as api_router
 from app.core.config import settings
 from app.core.logging import setup_logging
+from app.core.rate_limit import rate_limit_middleware
 
 setup_logging()
 
@@ -34,15 +34,34 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.middleware("http")(rate_limit_middleware)
 
 app.include_router(
     api_router,
     prefix=settings.API_V1_PREFIX,
 )
 
-media_dir = Path("media")
+media_dir = Path(settings.PUBLIC_MEDIA_STORAGE_DIR).resolve()
 media_dir.mkdir(parents=True, exist_ok=True)
-app.mount("/media", StaticFiles(directory=media_dir), name="media")
+
+
+@app.get("/media/{asset_path:path}", include_in_schema=False)
+def public_media(asset_path: str):
+    """Serve intentionally public assets while denying every private subtree."""
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+
+    normalized = asset_path.replace("\\", "/").lstrip("/")
+    if not normalized or normalized == "ai-designs" or normalized.startswith("ai-designs/"):
+        raise HTTPException(status_code=404, detail="Media not found.")
+    root = media_dir
+    target = (root / normalized).resolve()
+    if root not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="Media not found.")
+    return FileResponse(target, headers={
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "public, max-age=3600",
+    })
 
 
 @app.get("/")
