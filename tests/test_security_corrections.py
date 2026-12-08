@@ -9,7 +9,9 @@ from pydantic import ValidationError
 from app.core.config import Settings, settings
 from app.core import rate_limit
 from app.api.v1.endpoints.ai_designs import (
+    _design_out,
     _private_design_file,
+    _private_design_path,
     _private_media_url,
     _share_signature,
     read_private_design_media,
@@ -112,7 +114,12 @@ def test_private_media_resolves_only_referenced_files_and_migrates_legacy_urls(t
             path = media / filename
             path.write_bytes(b"image")
             assert _private_media_url(legacy.image_url, user.id) == f"/api/v1/ai-designs/private-media/{user.id}/{filename}"
+            assert _design_out(legacy).image_url == f"/api/v1/ai-designs/private-media/{user.id}/{filename}"
             assert _private_design_file(user.id, filename, db) == path.resolve()
+            authorized_response = read_private_design_media(
+                user.id, filename, db, user
+            )
+            assert authorized_response.path == path.resolve()
             assert _share_signature(legacy.id, user.id, filename, 1) != _share_signature(legacy.id, user.id, filename, 2)
             with pytest.raises(HTTPException) as exc:
                 _private_design_file(user.id, "not-referenced.png", db)
@@ -136,6 +143,24 @@ def test_private_media_resolves_only_referenced_files_and_migrates_legacy_urls(t
     finally:
         Base.metadata.drop_all(engine)
         engine.dispose()
+
+
+def test_private_design_responses_normalize_proxy_and_outdated_absolute_hosts():
+    owner_id = 734
+    filename = "existing-design.png"
+    canonical = f"/api/v1/ai-designs/private-media/{owner_id}/{filename}"
+
+    # Railway/proxy request.base_url can reflect an internal or stale host.
+    # Responses must remain relative so Flutter resolves them against its
+    # configured HTTPS production origin while keeping private-media auth.
+    for supplied in (
+        f"http://naijaaibackend.railway.internal/api/v1/ai-designs/private-media/99/{filename}",
+        f"https://old-api.example.test/api/v1/ai-designs/private-media/99/{filename}?signature=do-not-return",
+        f"https://old-api.example.test/media/ai-designs/99/{filename}",
+    ):
+        assert _private_media_url(supplied, owner_id) == canonical
+
+    assert _private_design_path(owner_id, filename) == canonical
 
 
 def test_public_media_does_not_serve_legacy_private_design_paths():

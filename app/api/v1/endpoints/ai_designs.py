@@ -106,14 +106,25 @@ class DesignGenerationResponse(BaseModel):
 def _private_media_url(value: str | None, owner_id: int) -> str | None:
     if not value:
         return None
-    from urllib.parse import urlparse
-
     parsed = urlparse(value)
-    prefix = "/media/ai-designs/"
-    if parsed.path.startswith(prefix):
-        filename = Path(parsed.path).name
-        return f"{settings.API_V1_PREFIX}/ai-designs/private-media/{owner_id}/{filename}"
+    filename = None
+    legacy = re.fullmatch(r"/media/ai-designs/\d+/([^/]+)", parsed.path)
+    private_prefix = f"{settings.API_V1_PREFIX.rstrip('/')}/ai-designs/private-media/"
+    private = re.fullmatch(re.escape(private_prefix) + r"\d+/([^/]+)", parsed.path)
+    # Normalize any previously stored absolute host (including old Railway or
+    # proxy/internal hosts) to the authenticated API path. The host and any
+    # query string are intentionally discarded; the current owner is used.
+    if legacy:
+        filename = legacy.group(1)
+    elif private:
+        filename = private.group(1)
+    if filename:
+        return _private_design_path(owner_id, filename)
     return value
+
+
+def _private_design_path(owner_id: int, filename: str) -> str:
+    return f"{settings.API_V1_PREFIX.rstrip('/')}/ai-designs/private-media/{owner_id}/{filename}"
 
 
 def _design_out(row: AIDesign) -> AIDesignOut:
@@ -406,7 +417,7 @@ def generate_fabric_designs(
     def save_source(content: bytes, prefix: str) -> str:
         name = f"{prefix}-{uuid.uuid4().hex}.png"
         (storage_dir / name).write_bytes(content)
-        return str(request.base_url).rstrip("/") + f"{settings.API_V1_PREFIX}/ai-designs/private-media/{user_id}/{name}"
+        return _private_design_path(user_id, name)
 
     fabric_image_url = save_source(image_bytes, "fabric")
     style_reference_image_url = save_source(style_image_bytes, "style-reference") if style_image_bytes else None
@@ -421,7 +432,7 @@ def generate_fabric_designs(
             raise HTTPException(status_code=502, detail="AI image generation returned invalid output.") from exc
         filename = f"{uuid.uuid4().hex}.png"
         (storage_dir / filename).write_bytes(image_bytes)
-        image_url = str(request.base_url).rstrip("/") + f"{settings.API_V1_PREFIX}/ai-designs/private-media/{user_id}/{filename}"
+        image_url = _private_design_path(user_id, filename)
         row = AIDesign(
             user_id=user_id,
             image_url=image_url,
