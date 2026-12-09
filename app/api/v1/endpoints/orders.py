@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 from app.core.database import get_db
+from app.core.admin_permissions import admin_role, require_admin
 from app.dependencies.auth import get_current_user
 from app.models.marketplace import Order, OrderItem, OrderStatusEvent, Product
 from app.models.marketplace_checkout import MarketplaceCheckout, MarketplaceCheckoutOrder
@@ -97,7 +98,19 @@ def list_my_orders(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le
     query = db.query(Order).options(joinedload(Order.items), joinedload(Order.events))
     if not user.is_admin:
         query = query.filter((Order.customer_id == user.id) | (Order.seller_id == user.id))
-    return query.order_by(Order.created_at.desc()).offset(offset).limit(limit).all()
+    else:
+        require_admin(user, "orders:read")
+    rows = query.order_by(Order.created_at.desc()).offset(offset).limit(limit).all()
+    if user.is_admin and admin_role(user) == "read_only_auditor":
+        return [_redact_order_address(row) for row in rows]
+    return rows
+
+
+def _redact_order_address(row: Order):
+    data = OrderOut.model_validate(row).model_dump()
+    data["delivery_address"] = "[REDACTED]"
+    data["customer_note"] = None
+    return data
 
 @router.get("/customer", response_model=list[OrderOut])
 def customer_orders(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
@@ -111,7 +124,11 @@ def tailor_orders(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=
 def get_order(order_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = db.query(Order).options(joinedload(Order.items), joinedload(Order.events)).filter(Order.id == order_id).first()
     if not row: raise HTTPException(404, "Order not found.")
-    if user.id not in (row.customer_id, row.seller_id) and not user.is_admin: raise HTTPException(403, "You cannot view this order.")
+    if user.id not in (row.customer_id, row.seller_id):
+        if not user.is_admin: raise HTTPException(403, "You cannot view this order.")
+        require_admin(user, "orders:read")
+    if user.is_admin and admin_role(user) == "read_only_auditor":
+        return _redact_order_address(row)
     return row
 
 
@@ -138,6 +155,8 @@ def update_order_status(order_id: int, payload: StatusUpdate, db: Session = Depe
     # released to withdrawable earnings.
     customer_steps = {"pending": {"cancelled"}, "delivered": {"completed"}}
     if user.id == row.seller_id or user.is_admin:
+        if user.is_admin and user.id != row.seller_id:
+            require_admin(user, "orders:manage")
         if user.id == row.seller_id and not user.is_admin and not db.query(SellerApplication.id).filter(SellerApplication.user_id == user.id, SellerApplication.status == "approved").first():
             raise HTTPException(403, "An approved seller account is required to manage orders.")
         allowed = seller_steps.get(row.status, set())

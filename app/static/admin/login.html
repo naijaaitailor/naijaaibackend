@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Administrator sign in · Naija AI Tailor</title>
+  <link rel="stylesheet" href="/admin-assets/admin.css">
+  <script defer src="/admin-assets/login.js"></script>
+</head>
+<body class="login-page">
+  <main class="login-shell">
+    <section class="login-story" aria-label="Naija AI Tailor administration">
+      <a class="brand brand-light" href="/" aria-label="Naija AI Tailor home">
+        <span class="brand-mark" aria-hidden="true">N</span><span>Naija <b>AI Tailor</b></span>
+      </a>
+      <div class="story-copy">
+        <div class="eyebrow">PLATFORM OPERATIONS</div>
+        <h1>Made for the people shaping what’s next.</h1>
+        <p>One calm, secure workspace for the marketplace, makers and the details that keep everything moving.</p>
+      </div>
+      <div class="login-motif" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+      <div class="story-foot"><span class="status-dot"></span> Secure administrator access</div>
+    </section>
+    <section class="login-card-wrap">
+      <div class="login-card">
+        <div class="eyebrow eyebrow-green">WELCOME BACK</div>
+        <h2>Sign in to your workspace</h2>
+        <p class="muted">Use your administrator account credentials.</p>
+        <form id="login-form" autocomplete="on" novalidate>
+          <label for="phone">Phone number</label>
+          <div class="input-wrap"><span aria-hidden="true">＋</span><input id="phone" name="phone_number" type="tel" autocomplete="username" inputmode="tel" placeholder="234 800 000 0000" required maxlength="20"></div>
+          <label for="password">Password</label>
+          <div class="input-wrap"><span aria-hidden="true">⌑</span><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter your password" required maxlength="72"><button class="password-toggle" type="button" id="password-toggle" aria-label="Show password">Show</button></div>
+          <div id="login-error" class="form-error" role="alert" aria-live="polite"></div>
+          <button class="button button-primary button-wide" id="login-submit" type="submit"><span>Continue securely</span><span aria-hidden="true">→</span></button>
+        </form>
+        <p class="login-note"><span aria-hidden="true">▣</span> Your session is encrypted and automatically expires.</p>
+      </div>
+      <footer class="login-footer">© <span id="year"></span> Naija AI Tailor <span>·</span> Administration</footer>
+    </section>
+  </main>
+</body>
+</html>

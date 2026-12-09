@@ -5,10 +5,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.admin_permissions import require_admin
 from app.dependencies.auth import get_current_user
 from app.models.engagement import SupportMessage
 from app.models.user import User
 from app.schemas.engagement import SupportMessageCreate, SupportMessageOut, SupportMessageStatus
+from app.services.platform_service import audit_admin_action
 
 router = APIRouter()
 
@@ -46,8 +48,7 @@ def list_support_messages(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    if not current_user.is_admin:
-        raise HTTPException(status_code=403, detail="Administrator access required.")
+    require_admin(current_user, "support:read")
     query = db.query(SupportMessage)
     if status_filter:
         query = query.filter(SupportMessage.status == status_filter)
@@ -61,12 +62,13 @@ def update_support_status(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    if not current_user.is_admin:
-        raise HTTPException(status_code=403, detail="Administrator access required.")
+    require_admin(current_user, "support:manage")
     row = db.query(SupportMessage).filter(SupportMessage.id == message_id).first()
     if row is None:
         raise HTTPException(status_code=404, detail="Support message not found.")
     row.status = payload.status
+    audit_admin_action(db, current_user.id, "support.message.status.changed", "support_message", row.id,
+                       {"status": payload.status})
     db.commit()
     db.refresh(row)
     return row

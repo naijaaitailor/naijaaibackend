@@ -6,6 +6,7 @@ from fastapi import UploadFile, File, Form
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.exc import IntegrityError
 from app.core.database import get_db
+from app.core.admin_permissions import require_admin
 from app.dependencies.auth import get_current_user
 from app.models.marketplace import Category, Product, ProductImage
 from app.models.user import User
@@ -45,6 +46,9 @@ class VariantIn(BaseModel):
     image_url: str | None = None
 
 def require_approved_seller(db: Session, user: User) -> None:
+    if user.is_admin:
+        require_admin(user, "marketplace:manage")
+        return
     if not user.is_admin and not db.query(SellerApplication.id).filter(SellerApplication.user_id == user.id, SellerApplication.status == "approved").first():
         raise HTTPException(403, "An approved seller account is required.")
 
@@ -62,15 +66,15 @@ def my_seller_application(db: Session = Depends(get_db), user: User = Depends(ge
     return db.query(SellerApplication).filter(SellerApplication.user_id == user.id).order_by(SellerApplication.id.desc()).first()
 
 @router.get("/admin/seller-applications")
-def admin_seller_applications(status_filter: str | None = Query(None, alias="status"), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if not user.is_admin: raise HTTPException(403, "Administrator access required.")
+def admin_seller_applications(status_filter: str | None = Query(None, alias="status"), offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_admin(user, "marketplace:read")
     query = db.query(SellerApplication)
     if status_filter: query = query.filter(SellerApplication.status == status_filter)
-    return query.order_by(SellerApplication.created_at.desc()).all()
+    return query.order_by(SellerApplication.created_at.desc()).offset(offset).limit(limit).all()
 
 @router.patch("/admin/seller-applications/{application_id}")
 def review_seller_application(application_id: int, payload: SellerReviewIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if not user.is_admin: raise HTTPException(403, "Administrator access required.")
+    require_admin(user, "marketplace:manage")
     row = db.query(SellerApplication).filter(SellerApplication.id == application_id).with_for_update().first()
     if not row: raise HTTPException(404, "Seller application not found.")
     row.status = payload.status; row.review_reason = payload.reason
@@ -103,7 +107,9 @@ def list_product_variants(product_id: int, db: Session = Depends(get_db)):
 def add_product_variant(product_id: int, payload: VariantIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     product = db.query(Product).filter(Product.id == product_id).first()
     if not product: raise HTTPException(404, "Product not found.")
-    if product.seller_id != user.id and not user.is_admin: raise HTTPException(403, "Only the seller can manage variants.")
+    if product.seller_id != user.id:
+        if not user.is_admin: raise HTTPException(403, "Only the seller can manage variants.")
+        require_admin(user, "marketplace:manage")
     require_approved_seller(db, user)
     row = ProductVariant(product_id=product_id, **payload.model_dump()); db.add(row)
     try: db.commit(); db.refresh(row)
@@ -114,7 +120,9 @@ def add_product_variant(product_id: int, payload: VariantIn, db: Session = Depen
 def update_product_variant(product_id: int, variant_id: int, payload: VariantIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = db.query(ProductVariant).join(Product).filter(ProductVariant.id == variant_id, ProductVariant.product_id == product_id).first()
     if not row: raise HTTPException(404, "Variant not found.")
-    if row.product.seller_id != user.id and not user.is_admin: raise HTTPException(403, "Only the seller can manage variants.")
+    if row.product.seller_id != user.id:
+        if not user.is_admin: raise HTTPException(403, "Only the seller can manage variants.")
+        require_admin(user, "marketplace:manage")
     require_approved_seller(db, user)
     for key, value in payload.model_dump().items(): setattr(row, key, value)
     db.commit(); db.refresh(row); return row
@@ -123,7 +131,9 @@ def update_product_variant(product_id: int, variant_id: int, payload: VariantIn,
 def delete_product_variant(product_id: int, variant_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = db.query(ProductVariant).join(Product).filter(ProductVariant.id == variant_id, ProductVariant.product_id == product_id).first()
     if not row: raise HTTPException(404, "Variant not found.")
-    if row.product.seller_id != user.id and not user.is_admin: raise HTTPException(403, "Only the seller can manage variants.")
+    if row.product.seller_id != user.id:
+        if not user.is_admin: raise HTTPException(403, "Only the seller can manage variants.")
+        require_admin(user, "marketplace:manage")
     require_approved_seller(db, user)
     product = row.product
     db.delete(row)
@@ -141,10 +151,11 @@ def list_categories(db: Session = Depends(get_db)):
 
 @router.post("/categories", response_model=CategoryOut, status_code=201)
 def create_category(payload: CategoryCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if not user.is_admin:
-        raise HTTPException(403, "Administrator access required.")
+    require_admin(user, "marketplace:manage")
     row = Category(**payload.model_dump())
     db.add(row)
+    db.flush()
+    audit_admin_action(db, user.id, "category.created", "category", row.id, {"slug": row.slug})
     try:
         db.commit(); db.refresh(row)
     except IntegrityError as exc:
@@ -153,20 +164,23 @@ def create_category(payload: CategoryCreate, db: Session = Depends(get_db), user
 
 @router.put("/categories/{category_id}", response_model=CategoryOut)
 def update_category(category_id: int, payload: CategoryCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if not user.is_admin: raise HTTPException(403, "Administrator access required.")
+    require_admin(user, "marketplace:manage")
     row = db.query(Category).filter(Category.id == category_id).first()
     if not row: raise HTTPException(404, "Category not found.")
+    previous = {"name": row.name, "slug": row.slug, "is_active": row.is_active}
     for key, value in payload.model_dump().items(): setattr(row, key, value)
+    audit_admin_action(db, user.id, "category.updated", "category", row.id, {"before": previous, "after": {"name": row.name, "slug": row.slug, "is_active": row.is_active}})
     try: db.commit(); db.refresh(row)
     except IntegrityError as exc: db.rollback(); raise HTTPException(409, "Category name or slug already exists.") from exc
     return row
 
 @router.delete("/categories/{category_id}", status_code=204)
 def archive_category(category_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if not user.is_admin: raise HTTPException(403, "Administrator access required.")
+    require_admin(user, "marketplace:manage")
     row = db.query(Category).filter(Category.id == category_id).first()
     if not row: raise HTTPException(404, "Category not found.")
     row.is_active = False
+    audit_admin_action(db, user.id, "category.archived", "category", row.id, {"slug": row.slug})
     db.commit()
 
 @router.get("/products", response_model=list[ProductOut])
@@ -210,7 +224,9 @@ def get_product(product_id: int, db: Session = Depends(get_db)):
 def update_product(product_id: int, payload: ProductUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = db.query(Product).filter(Product.id == product_id).first()
     if not row: raise HTTPException(404, "Product not found.")
-    if row.seller_id != user.id and not user.is_admin: raise HTTPException(403, "Only the seller can update this product.")
+    if row.seller_id != user.id:
+        if not user.is_admin: raise HTTPException(403, "Only the seller can update this product.")
+        require_admin(user, "marketplace:manage")
     require_approved_seller(db, user)
     changes = payload.model_dump(exclude_unset=True)
     if "category_id" in changes and not db.query(Category).filter(Category.id == changes["category_id"], Category.is_active.is_(True)).first(): raise HTTPException(404, "Active category not found.")
@@ -221,7 +237,9 @@ def update_product(product_id: int, payload: ProductUpdate, db: Session = Depend
 def delete_product(product_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = db.query(Product).filter(Product.id == product_id).first()
     if not row: raise HTTPException(404, "Product not found.")
-    if row.seller_id != user.id and not user.is_admin: raise HTTPException(403, "Only the seller can archive this product.")
+    if row.seller_id != user.id:
+        if not user.is_admin: raise HTTPException(403, "Only the seller can archive this product.")
+        require_admin(user, "marketplace:manage")
     require_approved_seller(db, user)
     row.is_active = False
     db.commit()
@@ -230,7 +248,9 @@ def delete_product(product_id: int, db: Session = Depends(get_db), user: User = 
 def add_product_image(product_id: int, payload: ImageCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     product = db.query(Product).filter(Product.id == product_id).first()
     if not product: raise HTTPException(404, "Product not found.")
-    if product.seller_id != user.id and not user.is_admin: raise HTTPException(403, "Only the seller can manage product images.")
+    if product.seller_id != user.id:
+        if not user.is_admin: raise HTTPException(403, "Only the seller can manage product images.")
+        require_admin(user, "marketplace:manage")
     require_approved_seller(db, user)
     if payload.is_primary:
         for image in product.images: image.is_primary = False
@@ -244,7 +264,9 @@ async def upload_product_image(product_id: int, file: UploadFile = File(...), al
                                db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     product = db.query(Product).filter(Product.id == product_id).first()
     if not product: raise HTTPException(404, "Product not found.")
-    if product.seller_id != user.id and not user.is_admin: raise HTTPException(403, "Only the seller can manage product images.")
+    if product.seller_id != user.id:
+        if not user.is_admin: raise HTTPException(403, "Only the seller can manage product images.")
+        require_admin(user, "marketplace:manage")
     require_approved_seller(db, user)
     raw = await file.read(10 * 1024 * 1024 + 1)
     if len(raw) > 10 * 1024 * 1024: raise HTTPException(413, "Image exceeds the 10 MB limit.")
@@ -272,6 +294,8 @@ async def upload_product_image(product_id: int, file: UploadFile = File(...), al
 def delete_product_image(product_id: int, image_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = db.query(ProductImage).join(Product).filter(ProductImage.id == image_id, ProductImage.product_id == product_id).first()
     if not row: raise HTTPException(404, "Product image not found.")
-    if row.product.seller_id != user.id and not user.is_admin: raise HTTPException(403, "Only the seller can manage product images.")
+    if row.product.seller_id != user.id:
+        if not user.is_admin: raise HTTPException(403, "Only the seller can manage product images.")
+        require_admin(user, "marketplace:manage")
     require_approved_seller(db, user)
     db.delete(row); db.commit()

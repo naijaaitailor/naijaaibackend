@@ -1,8 +1,10 @@
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.router import router as api_router
+from app.admin_portal import router as admin_portal_router
 from app.core.config import settings
 from app.core.logging import setup_logging
 from app.core.rate_limit import rate_limit_middleware
@@ -39,6 +41,12 @@ app.middleware("http")(rate_limit_middleware)
 app.include_router(
     api_router,
     prefix=settings.API_V1_PREFIX,
+)
+app.include_router(admin_portal_router)
+app.mount(
+    "/admin-assets",
+    StaticFiles(directory=Path(__file__).parent / "static" / "admin"),
+    name="admin-assets",
 )
 
 media_dir = Path(settings.PUBLIC_MEDIA_STORAGE_DIR).resolve()

@@ -15,6 +15,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import settings
+from app.core.admin_permissions import has_admin_permission, require_admin
 from app.core.database import SessionLocal, get_db
 from app.core.security import generate_secure_token, hash_token
 from app.dependencies.auth import get_current_user
@@ -60,7 +61,10 @@ def _ensure_access(db: Session, conversation_id: int, user: User) -> Conversatio
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found.")
     is_participant = db.query(ConversationParticipant.id).filter_by(conversation_id=conversation_id, user_id=user.id).first() is not None
-    if is_participant or (user.is_admin and conversation.conversation_type == "support"):
+    if user.is_admin and conversation.conversation_type == "support":
+        require_admin(user, "support:read")
+        return conversation
+    if is_participant:
         return conversation
     raise HTTPException(status_code=403, detail="You are not a participant in this conversation.")
 
@@ -106,6 +110,8 @@ def _message_out(db: Session, message: ConversationMessage) -> dict:
 
 
 def _store_message(db: Session, conversation: Conversation, user: User, payload: MessageCreate) -> ConversationMessage:
+    if user.is_admin and conversation.conversation_type == "support":
+        require_admin(user, "support:manage")
     text = payload.body.strip() if payload.body else None
     attachment = None
     if payload.attachment_id:
@@ -132,7 +138,8 @@ def _store_message(db: Session, conversation: Conversation, user: User, payload:
     db.flush()
     recipient_ids = [uid for uid in _participants(db, conversation.id) if uid != user.id]
     if conversation.conversation_type == "support":
-        recipient_ids.extend(row[0] for row in db.query(User.id).filter(User.is_admin.is_(True), User.is_active.is_(True), User.id != user.id).all())
+        admins = db.query(User).filter(User.is_admin.is_(True), User.is_active.is_(True), User.id != user.id).all()
+        recipient_ids.extend(admin.id for admin in admins if has_admin_permission(admin, "support:read"))
     for recipient_id in set(recipient_ids):
         db.add(MessageReceipt(message_id=row.id, user_id=recipient_id))
         preview = text[:160] if text else "Sent an attachment"
@@ -148,7 +155,8 @@ async def _deliver(db: Session, message: ConversationMessage, actor_id: int):
     recipient_ids = [uid for uid in _participants(db, message.conversation_id) if uid != actor_id]
     conversation = db.query(Conversation).filter_by(id=message.conversation_id).first()
     if conversation and conversation.conversation_type == "support":
-        recipient_ids.extend(row[0] for row in db.query(User.id).filter(User.is_admin.is_(True), User.is_active.is_(True), User.id != actor_id).all())
+        admins = db.query(User).filter(User.is_admin.is_(True), User.is_active.is_(True), User.id != actor_id).all()
+        recipient_ids.extend(admin.id for admin in admins if has_admin_permission(admin, "support:read"))
     delivered = await presence_hub.broadcast(recipient_ids, event)
     if delivered:
         db.query(MessageReceipt).filter(MessageReceipt.message_id == message.id, MessageReceipt.user_id.in_(delivered)).update(
@@ -266,6 +274,8 @@ def create_conversation(payload: ConversationCreate, db: Session = Depends(get_d
 
 @router.get("/conversations", response_model=list[ConversationOut])
 async def list_conversations(q: str | None = Query(default=None, max_length=100), offset: int = Query(default=0, ge=0), limit: int = Query(default=30, ge=1, le=100), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    if user.is_admin:
+        require_admin(user, "support:read")
     membership = db.query(ConversationParticipant.id).filter(ConversationParticipant.conversation_id == Conversation.id, ConversationParticipant.user_id == user.id).exists()
     query = db.query(Conversation).filter(or_(membership, Conversation.conversation_type == "support") if user.is_admin else membership)
     if q:
@@ -373,7 +383,9 @@ def ask_order_assistant(conversation_id: int, payload: OrderAssistantQuestion, d
 @router.patch("/conversations/{conversation_id}", response_model=ConversationOut)
 def update_conversation(conversation_id: int, payload: ConversationStatusUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = _ensure_access(db, conversation_id, user)
-    if not user.is_admin and (row.conversation_type != "support" or row.created_by_id != user.id):
+    if user.is_admin and row.conversation_type == "support":
+        require_admin(user, "support:manage")
+    elif not user.is_admin and (row.conversation_type != "support" or row.created_by_id != user.id):
         raise HTTPException(status_code=403, detail="Only support owners or administrators can change this status.")
     row.status = payload.status
     row.updated_at = datetime.now(timezone.utc)

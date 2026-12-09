@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Operations dashboard · Naija AI Tailor</title>
+  <link rel="stylesheet" href="/admin-assets/admin.css">
+  <script defer src="/admin-assets/admin.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="/admin/dashboard"><span class="brand-mark" aria-hidden="true">N</span><span>Naija <b>AI Tailor</b></span></a>
+      <div class="nav-label">Workspace</div>
+      <nav class="nav-list" id="primary-nav" aria-label="Admin modules">
+        <button class="nav-item active" data-section="overview"><span class="nav-icon">◫</span>Overview</button>
+        <button class="nav-item" data-section="customers"><span class="nav-icon">♙</span>Customers</button>
+        <button class="nav-item" data-section="tailors"><span class="nav-icon">✂</span>Tailors</button>
+        <button class="nav-item" data-section="sellers"><span class="nav-icon">▣</span>Sellers</button>
+        <button class="nav-item" data-section="marketplace"><span class="nav-icon">⌂</span>Marketplace</button>
+        <button class="nav-item" data-section="orders"><span class="nav-icon">▤</span>Orders</button>
+        <button class="nav-item" data-section="tailoring"><span class="nav-icon">⌖</span>Tailoring requests</button>
+        <button class="nav-item" data-section="growth"><span class="nav-icon">✦</span>Subscriptions & referrals</button>
+        <button class="nav-item" data-section="ai"><span class="nav-icon">✧</span>AI Studio</button>
+        <button class="nav-item" data-section="finance"><span class="nav-icon">₦</span>Finance</button>
+        <button class="nav-item" data-section="support"><span class="nav-icon">☏</span>Support</button>
+        <button class="nav-item" data-section="settings"><span class="nav-icon">⚙</span>Settings</button>
+        <button class="nav-item" data-section="audit"><span class="nav-icon">◷</span>Audit trail</button>
+        <button class="nav-item hidden" id="admins-nav" data-section="admins"><span class="nav-icon">♧</span>Admin accounts</button>
+      </nav>
+      <div class="sidebar-bottom">
+        <button class="nav-item" id="logout-button"><span class="nav-icon">⇥</span>Sign out</button>
+        <div class="admin-mini"><span class="avatar" id="user-avatar">A</span><span><strong id="user-label">Administrator</strong><small id="user-role">Loading role…</small></span></div>
+      </div>
+      <button class="sidebar-collapse" id="sidebar-close" aria-label="Close navigation">‹</button>
+    </aside>
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-button sidebar-mobile-toggle" id="menu-toggle" aria-label="Open navigation">☰</button>
+          <div class="crumb">Operations <span> / </span> <b id="breadcrumb-title">Overview</b></div>
+        </div>
+        <div class="topbar-actions">
+          <input id="global-search" class="top-search" type="search" placeholder="Search this view…" aria-label="Search current view">
+          <button class="icon-button" id="refresh-button" title="Refresh data" aria-label="Refresh data">⟳</button>
+          <button class="icon-button" id="theme-button" title="Toggle appearance" aria-label="Toggle appearance">◐</button>
+          <button class="icon-button" id="notification-button" title="Recent activity" aria-label="Recent activity">♧</button>
+        </div>
+      </header>
+      <div class="content" id="page-content"><div class="loading" aria-label="Loading administration dashboard"></div></div>
+    </main>
+  </div>
+  <div id="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <div id="modal-root"></div>
+</body>
+</html>

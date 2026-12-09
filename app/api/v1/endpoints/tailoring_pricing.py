@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.admin_permissions import require_admin
 from app.dependencies.auth import get_current_user
 from app.models.marketplace import Product
 from app.models.tailor import Tailor
@@ -53,8 +54,7 @@ class QuoteWrite(BaseModel):
 
 
 def _admin(user: User):
-    if not user.is_admin:
-        raise HTTPException(403, "Administrator access required.")
+    require_admin(user, "settings:manage")
 
 
 @router.post("/estimate")
@@ -172,7 +172,9 @@ def quotation_history(request_id: int, db: Session = Depends(get_db), user: User
     request = db.query(TailoringRequest).filter_by(id=request_id).first()
     if request is None: raise HTTPException(404, "Tailoring request not found.")
     tailor = db.query(Tailor.id).filter_by(id=request.tailor_id, user_id=user.id).first()
-    if request.customer_id != user.id and tailor is None and not user.is_admin: raise HTTPException(403, "You cannot view these quotations.")
+    if request.customer_id != user.id and tailor is None:
+        if not user.is_admin: raise HTTPException(403, "You cannot view these quotations.")
+        require_admin(user, "tailors:read")
     rows = db.query(TailoringQuotation).filter_by(tailoring_request_id=request.id).order_by(TailoringQuotation.version).all()
     return [{"id": r.id, "version": r.version, "amount_kobo": r.amount_kobo, "currency": r.currency,
         "status": r.status, "note": r.note, "created_at": r.created_at} for r in rows]

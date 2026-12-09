@@ -86,6 +86,7 @@ class TailorReview(Base, TimestampMixin):
     tailoring_request_id: Mapped[int | None] = mapped_column(ForeignKey("tailoring_requests.id", ondelete="SET NULL"))
     rating: Mapped[int] = mapped_column(Integer, nullable=False)
     body: Mapped[str | None] = mapped_column(Text)
+    is_visible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true", index=True)
 
 
 class TailorPortfolioEntry(Base, TimestampMixin):

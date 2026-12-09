@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.api.v1.endpoints.wallets import paystack_request
 from app.core.database import get_db
 from app.core.config import settings
+from app.core.admin_permissions import require_admin
 from app.dependencies.auth import get_current_user
 from app.models.engagement import Subscription, SubscriptionPlan
 from app.models.user import User
@@ -24,8 +25,7 @@ def list_plans(db: Session = Depends(get_db)):
 
 @router.post("/plans", response_model=SubscriptionPlanOut, status_code=201)
 def create_plan(payload: SubscriptionPlanCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if not user.is_admin:
-        raise HTTPException(status_code=403, detail="Administrator access required.")
+    require_admin(user, "settings:manage")
     row = SubscriptionPlan(**payload.model_dump(), currency="NGN", is_active=True)
     db.add(row)
     try:
@@ -39,10 +39,36 @@ def create_plan(payload: SubscriptionPlanCreate, db: Session = Depends(get_db), 
     return row
 
 
+@router.get("/plans/admin", response_model=list[SubscriptionPlanOut])
+def list_plans_admin(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_admin(user, "settings:read")
+    return db.query(SubscriptionPlan).order_by(SubscriptionPlan.price_kobo, SubscriptionPlan.id).all()
+
+
+@router.put("/plans/{plan_id}", response_model=SubscriptionPlanOut)
+def update_plan(plan_id: int, payload: SubscriptionPlanCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_admin(user, "settings:manage")
+    row = db.query(SubscriptionPlan).filter(SubscriptionPlan.id == plan_id).with_for_update().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Subscription plan not found.")
+    before = {key: getattr(row, key) for key in SubscriptionPlanCreate.model_fields}
+    for key, value in payload.model_dump().items():
+        setattr(row, key, value)
+    try:
+        db.flush()
+        audit_admin_action(db, user.id, "subscription.plan.updated", "subscription_plan", row.id,
+                           {"before": before, "after": payload.model_dump()})
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A plan with that name or slug already exists.") from exc
+    db.refresh(row)
+    return row
+
+
 @router.delete("/plans/{plan_id}", status_code=status.HTTP_204_NO_CONTENT)
 def archive_plan(plan_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if not user.is_admin:
-        raise HTTPException(status_code=403, detail="Administrator access required.")
+    require_admin(user, "settings:manage")
     row = db.query(SubscriptionPlan).filter(SubscriptionPlan.id == plan_id).first()
     if row is None:
         raise HTTPException(status_code=404, detail="Plan not found.")

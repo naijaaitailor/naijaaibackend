@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from PIL import Image, UnidentifiedImageError
 from sqlalchemy import func
@@ -15,8 +15,10 @@ from sqlalchemy.orm import Session
 from math import asin, cos, radians, sin, sqrt
 
 from app.core.database import get_db
+from app.core.admin_permissions import require_admin
 from app.core.config import settings
 from app.dependencies.auth import get_current_user
+from app.core.security import decode_access_token
 from app.models.tailor import Tailor, TailorPortfolioEntry
 from app.models.user import User
 from app.models.tailor import TailorReview
@@ -35,6 +37,9 @@ router = APIRouter()
 
 PORTFOLIO_MAX_BYTES = 8 * 1024 * 1024
 PORTFOLIO_FORMATS = {"JPEG", "PNG", "WEBP"}
+class TailorApplicationReview(BaseModel):
+    status: str = Field(pattern="^(approved|rejected|suspended)$")
+    reason: str = Field(min_length=3, max_length=500)
 
 
 def _portfolio_out(row: TailorPortfolioEntry) -> dict:
@@ -124,7 +129,7 @@ def find_tailors(
             distance = 6371.0088 * 2 * asin(sqrt(a))
             if distance > effective_radius:
                 continue
-        average, count = db.query(func.avg(TailorReview.rating), func.count(TailorReview.id)).filter(TailorReview.tailor_id == row.id).first()
+        average, count = db.query(func.avg(TailorReview.rating), func.count(TailorReview.id)).filter(TailorReview.tailor_id == row.id, TailorReview.is_visible.is_(True)).first()
         result.append({"id": row.id, "user_id": row.user_id, "business_name": row.business_name, "bio": row.bio,
             "profile_photo_url": row.profile_photo_url, "state": row.state, "lga": row.lga,
             "years_of_experience": row.years_of_experience, "specialization": row.specialization,
@@ -262,8 +267,7 @@ def update_my_tailor_profile(
 
 @router.patch("/{tailor_id}/approval", response_model=TailorResponse)
 def set_tailor_approval(tailor_id: int, is_active: bool, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    if not current_user.is_admin:
-        raise HTTPException(status_code=403, detail="Administrator access is required.")
+    require_admin(current_user, "tailors:manage")
     tailor = db.query(Tailor).filter(Tailor.id == tailor_id).first()
     if not tailor:
         raise HTTPException(status_code=404, detail="Tailor profile not found.")
@@ -276,13 +280,27 @@ def set_tailor_approval(tailor_id: int, is_active: bool, db: Session = Depends(g
 
 
 @router.get("/admin/applications")
-def admin_tailor_applications(status_filter: str | None = Query(default=None, alias="status", pattern="^(pending|approved|suspended)$"), offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100), db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    if not current_user.is_admin:
-        raise HTTPException(status_code=403, detail="Administrator access is required.")
+def admin_tailor_applications(status_filter: str | None = Query(default=None, alias="status", pattern="^(pending|approved|rejected|suspended)$"), offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100), db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    require_admin(current_user, "tailors:read")
     query = db.query(Tailor)
     if status_filter:
         query = query.filter(Tailor.approval_status == status_filter)
     return query.order_by(Tailor.created_at.desc()).offset(offset).limit(limit).all()
+
+
+@router.patch("/admin/applications/{tailor_id}")
+def review_tailor_application(tailor_id: int, payload: TailorApplicationReview,
+                              db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_admin(user, "tailors:manage")
+    tailor = db.query(Tailor).filter(Tailor.id == tailor_id).with_for_update().first()
+    if tailor is None:
+        raise HTTPException(404, "Tailor application not found.")
+    tailor.approval_status = payload.status
+    tailor.is_active = payload.status == "approved"
+    audit_admin_action(db, user.id, f"tailor.application.{payload.status}", "tailor", tailor.id,
+                       {"reason": payload.reason})
+    db.commit()
+    return {"id": tailor.id, "approval_status": tailor.approval_status, "is_active": tailor.is_active}
 
 
 @router.post("/{tailor_id}/reviews", status_code=201)
@@ -310,11 +328,11 @@ def create_tailor_review(tailor_id: int, payload: TailorReviewCreate, db: Sessio
 def list_tailor_reviews(tailor_id: int, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), db: Session = Depends(get_db)):
     tailor = db.query(Tailor.id).filter(Tailor.id == tailor_id, Tailor.approval_status == "approved", Tailor.is_active.is_(True)).first()
     if not tailor: raise HTTPException(404, "Approved tailor profile not found.")
-    rows = db.query(TailorReview).filter(TailorReview.tailor_id == tailor_id).order_by(TailorReview.created_at.desc()).offset(offset).limit(limit).all()
+    rows = db.query(TailorReview).filter(TailorReview.tailor_id == tailor_id, TailorReview.is_visible.is_(True)).order_by(TailorReview.created_at.desc()).offset(offset).limit(limit).all()
     return [{"id": r.id, "rating": r.rating, "body": r.body, "created_at": r.created_at} for r in rows]
 
 
-@router.get("/{tailor_id}/portfolio")
+@router.get("/{tailor_id:int}/portfolio")
 def list_portfolio(tailor_id: int, category: str | None = Query(default=None, max_length=100),
                    offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=100),
                    db: Session = Depends(get_db)):
@@ -324,7 +342,7 @@ def list_portfolio(tailor_id: int, category: str | None = Query(default=None, ma
         TailorPortfolioEntry.status == "approved", TailorPortfolioEntry.archived_at.is_(None))
     if category: query = query.filter(TailorPortfolioEntry.category.ilike(category.strip()))
     rows = query.order_by(TailorPortfolioEntry.created_at.desc()).offset(offset).limit(limit).all()
-    average, count = db.query(func.avg(TailorReview.rating), func.count(TailorReview.id)).filter(TailorReview.tailor_id == tailor_id).first()
+    average, count = db.query(func.avg(TailorReview.rating), func.count(TailorReview.id)).filter(TailorReview.tailor_id == tailor_id, TailorReview.is_visible.is_(True)).first()
     return {"tailor_id": tailor_id, "average_rating": float(average) if average is not None else None,
         "review_count": count, "entries": [_portfolio_out(row) for row in rows]}
 
@@ -335,6 +353,17 @@ def my_portfolio(db: Session = Depends(get_db), user: User = Depends(get_current
     if tailor is None: raise HTTPException(404, "Tailor profile not found.")
     rows = db.query(TailorPortfolioEntry).filter_by(tailor_id=tailor.id).order_by(TailorPortfolioEntry.created_at.desc()).all()
     return [_portfolio_out(row) for row in rows]
+
+
+@router.get("/admin/portfolio")
+def admin_list_portfolios(status_filter: str | None = Query(default=None, alias="status", pattern="^(pending|approved|rejected)$"),
+                          offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=100),
+                          db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_admin(user, "tailors:read")
+    query = db.query(TailorPortfolioEntry)
+    if status_filter:
+        query = query.filter(TailorPortfolioEntry.status == status_filter)
+    return [_portfolio_out(row) for row in query.order_by(TailorPortfolioEntry.created_at.desc()).offset(offset).limit(limit).all()]
 
 
 @router.post("/me/portfolio", status_code=201)
@@ -387,10 +416,22 @@ def archive_portfolio_entry(entry_id: int, db: Session = Depends(get_db), user: 
 
 
 @router.get("/{tailor_id}/portfolio/{entry_id}/images/{image_index}")
-def portfolio_image(tailor_id: int, entry_id: int, image_index: int, db: Session = Depends(get_db)):
+def portfolio_image(tailor_id: int, entry_id: int, image_index: int,
+                    request: Request,
+                    db: Session = Depends(get_db)):
     row = db.query(TailorPortfolioEntry).filter_by(id=entry_id, tailor_id=tailor_id).first()
     if row is None or image_index < 0 or image_index >= len(row.images or []): raise HTTPException(404, "Portfolio image not found.")
-    if row.status != "approved" or row.archived_at is not None: raise HTTPException(404, "Portfolio image not found.")
+    if row.archived_at is not None: raise HTTPException(404, "Portfolio image not found.")
+    if row.status != "approved":
+        authorization = request.headers.get("authorization", "")
+        token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+        user_id = decode_access_token(token) if token else None
+        user = db.query(User).filter(User.id == int(user_id or 0), User.is_active.is_(True), User.is_admin.is_(True)).first()
+        if user is None:
+            raise HTTPException(404, "Portfolio image not found.")
+        require_admin(user, "tailors:read")
+        audit_admin_action(db, user.id, "tailor.portfolio.image.viewed", "tailor_portfolio_entry", row.id)
+        db.commit()
     filename = row.images[image_index].get("filename", "")
     if Path(filename).name != filename or not filename.endswith(".jpg"): raise HTTPException(404, "Portfolio image not found.")
     root = Path(settings.TAILOR_PORTFOLIO_STORAGE_DIR).resolve()
@@ -399,23 +440,17 @@ def portfolio_image(tailor_id: int, entry_id: int, image_index: int, db: Session
     return FileResponse(target, media_type="image/jpeg", filename=filename)
 
 
-@router.get("/admin/portfolio")
-def admin_list_portfolios(status_filter: str | None = Query(default=None, alias="status", pattern="^(pending|approved|rejected)$"),
-                          offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
-                          db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if not user.is_admin: raise HTTPException(403, "Administrator access required.")
-    query = db.query(TailorPortfolioEntry)
-    if status_filter: query = query.filter(TailorPortfolioEntry.status == status_filter)
-    return [_portfolio_out(row) for row in query.order_by(TailorPortfolioEntry.created_at.desc()).offset(offset).limit(limit).all()]
-
-
 @router.patch("/admin/portfolio/{entry_id}/moderation")
 def moderate_portfolio(entry_id: int, status_value: str = Query(alias="status", pattern="^(approved|rejected)$"),
+                       payload: dict | None = Body(default=None),
                        db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if not user.is_admin: raise HTTPException(403, "Administrator access required.")
+    require_admin(user, "tailors:manage")
     row = db.query(TailorPortfolioEntry).filter_by(id=entry_id).with_for_update().first()
     if row is None: raise HTTPException(404, "Portfolio entry not found.")
     row.status = status_value
-    audit_admin_action(db, user.id, f"tailor.portfolio.{status_value}", "tailor_portfolio_entry", row.id)
+    reason = (payload or {}).get("reason", "Administrator portfolio moderation")
+    if not isinstance(reason, str) or not 3 <= len(reason.strip()) <= 500:
+        raise HTTPException(422, "Moderation reason must contain 3 to 500 characters.")
+    audit_admin_action(db, user.id, f"tailor.portfolio.{status_value}", "tailor_portfolio_entry", row.id, {"reason": reason.strip()})
     db.commit(); db.refresh(row)
     return _portfolio_out(row)

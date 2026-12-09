@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.admin_permissions import admin_role, require_admin
 from app.dependencies.auth import get_current_user
 from app.models.address import Address
 from app.models.measurement import Measurement
@@ -44,7 +45,7 @@ class ProgressUpdate(BaseModel):
     note: str | None = Field(default=None, max_length=1000)
 
 
-def _out(db: Session, row: TailoringRequest) -> dict:
+def _out(db: Session, row: TailoringRequest, *, redact_sensitive: bool = False) -> dict:
     events = db.query(TailoringRequestEvent).filter(TailoringRequestEvent.request_id == row.id).order_by(TailoringRequestEvent.id).all()
     profile = db.query(Tailor).filter(Tailor.id == row.tailor_id).first()
     material = db.query(Product).filter(Product.id == row.product_id).first() if row.product_id else None
@@ -64,7 +65,7 @@ def _out(db: Session, row: TailoringRequest) -> dict:
         "underbust", "dress_length", "skirt_length", "arm_circumference",
     )
     measurement_profile = None
-    if measurement:
+    if measurement and not redact_sensitive:
         measurement_profile = {
             "id": measurement.id,
             "name": measurement.name,
@@ -82,7 +83,8 @@ def _out(db: Session, row: TailoringRequest) -> dict:
         "tailor_name": profile.business_name if profile else None, "tailor_user_id": profile.user_id if profile else None, "product_id": row.product_id, "variant_id": row.variant_id, "material_name": material.name if material else None,
         "material_quantity": row.material_quantity, "design_image_url": row.design_image_url,
         "measurement_id": row.measurement_id, "measurement_profile": measurement_profile,
-        "instructions": row.instructions, "delivery_address": row.delivery_address,
+        "instructions": None if redact_sensitive else row.instructions,
+        "delivery_address": "[REDACTED]" if redact_sensitive else row.delivery_address,
         "garment_type": row.garment_type, "material_type": row.material_type, "complexity": row.complexity,
         "status": row.status, "progress_stage": row.progress_stage,
         "estimated_completion_at": row.estimated_completion_at, "created_at": row.created_at,
@@ -134,10 +136,13 @@ def create_request(payload: TailoringRequestCreate, db: Session = Depends(get_db
 def list_requests(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     tailor = db.query(Tailor.id).filter(Tailor.user_id == user.id).scalar()
     query = db.query(TailoringRequest)
-    if not user.is_admin:
+    if user.is_admin:
+        require_admin(user, "tailors:read")
+    else:
         query = query.filter((TailoringRequest.customer_id == user.id) | (TailoringRequest.tailor_id == tailor if tailor else False))
     rows = query.order_by(TailoringRequest.created_at.desc()).offset(offset).limit(limit).all()
-    return [_out(db, row) for row in rows]
+    redact = user.is_admin and admin_role(user) == "read_only_auditor"
+    return [_out(db, row, redact_sensitive=redact) for row in rows]
 
 
 @router.get("/{request_id}")
@@ -147,9 +152,12 @@ def get_request(request_id: int, db: Session = Depends(get_db), user: User = Dep
     is_assigned_tailor = db.query(Tailor.id).filter(
         Tailor.id == row.tailor_id, Tailor.user_id == user.id
     ).first() is not None
-    if user.id != row.customer_id and not is_assigned_tailor and not user.is_admin:
-        raise HTTPException(403, "You cannot view this request.")
-    return _out(db, row)
+    if user.id != row.customer_id and not is_assigned_tailor:
+        if not user.is_admin:
+            raise HTTPException(403, "You cannot view this request.")
+        require_admin(user, "tailors:read")
+    redact = user.is_admin and admin_role(user) == "read_only_auditor"
+    return _out(db, row, redact_sensitive=redact)
 
 
 @router.patch("/{request_id}/status")
@@ -158,7 +166,10 @@ def update_request_status(request_id: int, payload: TailoringStatusUpdate, db: S
     if not row: raise HTTPException(404, "Tailoring request not found.")
     tailor_owner = db.query(Tailor.id).filter(Tailor.id == row.tailor_id, Tailor.user_id == user.id).scalar()
     tailor_steps = {"pending": {"accepted", "declined"}, "accepted": {"processing", "cancelled"}, "processing": {"ready", "cancelled"}, "ready": set()}
-    if user.is_admin or tailor_owner:
+    if user.is_admin:
+        require_admin(user, "tailors:manage")
+        allowed = tailor_steps.get(row.status, set())
+    elif tailor_owner:
         allowed = tailor_steps.get(row.status, set())
     elif user.id == row.customer_id:
         allowed = {"cancelled"} if row.status == "pending" else ({"completed"} if row.status == "ready" and row.payment_status == "success" else set())
@@ -193,7 +204,9 @@ def update_order_progress(request_id: int, payload: ProgressUpdate, db: Session 
     row = db.query(TailoringRequest).filter_by(id=request_id).with_for_update().first()
     if row is None: raise HTTPException(404, "Tailoring request not found.")
     tailor_owner = db.query(Tailor.id).filter(Tailor.id == row.tailor_id, Tailor.user_id == user.id, Tailor.is_active.is_(True), Tailor.approval_status == "approved").first()
-    if tailor_owner is None and not user.is_admin: raise HTTPException(403, "Only the assigned approved tailor can update progress.")
+    if tailor_owner is None:
+        if not user.is_admin: raise HTTPException(403, "Only the assigned approved tailor can update progress.")
+        require_admin(user, "tailors:manage")
     if row.payment_status != "success": raise HTTPException(409, "Progress updates require confirmed payment.")
     stages = ["measurements_received", "material_preparation", "cutting", "sewing", "fitting", "finishing", "ready_for_collection", "ready_for_delivery"]
     current = stages.index(row.progress_stage) if row.progress_stage in stages else -1

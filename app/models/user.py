@@ -63,6 +63,10 @@ class User(Base, TimestampMixin):
 
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
+    # Nullable for ordinary customers/providers. Existing administrator rows
+    # are backfilled as operations_admin; super access requires verification.
+    admin_role: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+
     profile = relationship(
         "Profile",
         back_populates="user",
